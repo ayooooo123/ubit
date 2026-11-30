@@ -653,3 +653,75 @@ async fn rumble_channel_search_live() {
         "expected avatar url in {first}"
     );
 }
+
+#[tokio::test]
+#[ignore = "hits live rumble.com"]
+async fn rumble_channel_rich_meta_live() {
+    let client = Client::new();
+    let info = client
+        .info_json(
+            "https://rumble.com/c/nickjfuentes/videos?page=2",
+            InfoOptions::default(),
+        )
+        .await
+        .expect("rumble channel page 2");
+    println!(
+        "CHANNEL: title={} author={} verified={} subs={} nextPage={} totalPages={} thumb={}",
+        info["title"].as_str().unwrap_or(""),
+        info["author"].as_str().unwrap_or(""),
+        info["verified"].as_bool().unwrap_or(false),
+        info["subscriberText"].as_str().unwrap_or(""),
+        info["nextPage"].as_i64().unwrap_or(0),
+        info["totalPages"].as_i64().unwrap_or(0),
+        info["thumbnail"].as_str().unwrap_or(""),
+    );
+    let entries = info["entries"].as_array().expect("entries array");
+    assert!(entries.len() >= 10, "expected >= 10 videos on page 2");
+    for e in entries.iter().take(3) {
+        println!(
+            "  VID: id={} views={} likes={} comments={} h={} live={} date={} title={}",
+            e["id"].as_str().unwrap_or(""),
+            e["viewCount"].as_i64().unwrap_or(0),
+            e["likeCount"].as_i64().unwrap_or(0),
+            e["commentCount"].as_i64().unwrap_or(0),
+            e["height"].as_i64().unwrap_or(0),
+            e["isLive"].as_bool().unwrap_or(false),
+            e["uploadDate"].as_str().unwrap_or(""),
+            e["title"].as_str().unwrap_or(""),
+        );
+    }
+    assert_eq!(info["verified"].as_bool(), Some(true));
+    assert!(info["nextPage"].as_i64().unwrap_or(0) == 3);
+    assert!(info["totalPages"].as_i64().unwrap_or(0) >= 10);
+    assert!(entries[0]["viewCount"].as_i64().unwrap_or(0) > 0);
+    assert!(entries[0]["height"].as_i64().unwrap_or(0) >= 360);
+
+    // Also inspect video formats for the first video on page 2
+    let first_url = entries[0]["url"].as_str().unwrap();
+    let vid = client
+        .info_json(first_url, InfoOptions::default())
+        .await
+        .expect("rumble video info");
+    println!(
+        "VIDEO: id={} title={} dur={} formats={}",
+        vid["id"].as_str().unwrap_or(""),
+        vid["title"].as_str().unwrap_or(""),
+        vid["duration"].as_f64().unwrap_or(0.0),
+        vid["formats"].as_array().map(|a| a.len()).unwrap_or(0)
+    );
+    if let Some(fmts) = vid["formats"].as_array() {
+        for f in fmts {
+            println!(
+                "  FMT: id={} ext={} proto={} {}x{} vcodec={} acodec={} url={}",
+                f["id"].as_str().unwrap_or(""),
+                f["ext"].as_str().unwrap_or(""),
+                f["proto"].as_str().unwrap_or(""),
+                f["width"].as_i64().unwrap_or(0),
+                f["height"].as_i64().unwrap_or(0),
+                f["vcodec"].as_str().unwrap_or(""),
+                f["acodec"].as_str().unwrap_or(""),
+                f["url"].as_str().unwrap_or(""),
+            );
+        }
+    }
+}

@@ -149,6 +149,12 @@ struct PlaylistEntry {
     std::string upload_date;
     std::string subscriber_text;
     bool verified = false;
+    int64_t view_count = 0;
+    int64_t like_count = 0;
+    int64_t comment_count = 0;
+    int height = 0;
+    bool is_live = false;
+    int64_t watching_now = 0;
 
     Json to_json() const {
         Json j = Json::object();
@@ -159,6 +165,12 @@ struct PlaylistEntry {
         if (!upload_date.empty()) j["uploadDate"] = upload_date;
         if (!subscriber_text.empty()) j["subscriberText"] = subscriber_text;
         if (verified) j["verified"] = true;
+        if (view_count > 0) j["viewCount"] = view_count;
+        if (like_count > 0) j["likeCount"] = like_count;
+        if (comment_count > 0) j["commentCount"] = comment_count;
+        if (height > 0) j["height"] = height;
+        if (is_live) j["isLive"] = true;
+        if (watching_now > 0) j["watchingNow"] = watching_now;
         return j;
     }
 };
@@ -173,6 +185,10 @@ struct MediaInfo {
     std::string description;
     double duration = 0.0;
     std::string thumbnail;
+    std::string subscriber_text;
+    bool verified = false;
+    int next_page = 0;
+    int total_pages = 0;
     bool is_live = false;
     bool is_drm = false;
     std::vector<MediaFormat> formats;
@@ -191,6 +207,10 @@ struct MediaInfo {
         if (!description.empty()) j["description"] = description;
         if (duration > 0) j["duration"] = duration;
         if (!thumbnail.empty()) j["thumbnail"] = thumbnail;
+        if (!subscriber_text.empty()) j["subscriberText"] = subscriber_text;
+        if (verified) j["verified"] = true;
+        if (next_page > 0) j["nextPage"] = next_page;
+        if (total_pages > 0) j["totalPages"] = total_pages;
         j["isLive"] = is_live;
         j["isDRM"] = is_drm;
         Json fa = Json::array(); for (const auto& f : formats) fa.a.push_back(f.to_json()); j["formats"] = fa;

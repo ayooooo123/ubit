@@ -178,7 +178,13 @@ public struct PlaylistEntry: Codable, Sendable {
     public var uploadDate: String?
     public var subscriberText: String?
     public var verified: Bool?
-    public init(id: String, title: String, url: String, duration: Double? = nil, thumbnail: String? = nil, author: String? = nil, uploadDate: String? = nil, subscriberText: String? = nil, verified: Bool? = nil) {
+    public var viewCount: Int64?
+    public var likeCount: Int64?
+    public var commentCount: Int64?
+    public var height: Int?
+    public var isLive: Bool?
+    public var watchingNow: Int64?
+    public init(id: String, title: String, url: String, duration: Double? = nil, thumbnail: String? = nil, author: String? = nil, uploadDate: String? = nil, subscriberText: String? = nil, verified: Bool? = nil, viewCount: Int64? = nil, likeCount: Int64? = nil, commentCount: Int64? = nil, height: Int? = nil, isLive: Bool? = nil, watchingNow: Int64? = nil) {
         self.id = id
         self.title = title
         self.url = url
@@ -188,6 +194,12 @@ public struct PlaylistEntry: Codable, Sendable {
         self.uploadDate = uploadDate
         self.subscriberText = subscriberText
         self.verified = verified
+        self.viewCount = viewCount
+        self.likeCount = likeCount
+        self.commentCount = commentCount
+        self.height = height
+        self.isLive = isLive
+        self.watchingNow = watchingNow
     }
 }
 
@@ -201,6 +213,10 @@ public struct MediaInfo: Codable, Sendable {
     public var description: String?
     public var duration: Double?
     public var thumbnail: String?
+    public var subscriberText: String?
+    public var verified: Bool?
+    public var nextPage: Int?
+    public var totalPages: Int?
     public var isLive: Bool
     public var isDRM: Bool
     public var signInHint: String?
@@ -219,6 +235,10 @@ public struct MediaInfo: Codable, Sendable {
         description: String? = nil,
         duration: Double? = nil,
         thumbnail: String? = nil,
+        subscriberText: String? = nil,
+        verified: Bool? = nil,
+        nextPage: Int? = nil,
+        totalPages: Int? = nil,
         isLive: Bool = false,
         isDRM: Bool = false,
         signInHint: String? = nil,
@@ -233,6 +253,10 @@ public struct MediaInfo: Codable, Sendable {
         self.webpageURL = webpageURL
         self.author = author
         self.uploadDate = uploadDate
+        self.subscriberText = subscriberText
+        self.verified = verified
+        self.nextPage = nextPage
+        self.totalPages = totalPages
         self.description = description
         self.duration = duration
         self.thumbnail = thumbnail

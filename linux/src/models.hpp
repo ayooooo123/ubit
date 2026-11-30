@@ -147,6 +147,8 @@ struct PlaylistEntry {
     std::string thumbnail;
     std::string author;
     std::string upload_date;
+    std::string subscriber_text;
+    bool verified = false;
 
     Json to_json() const {
         Json j = Json::object();
@@ -155,6 +157,8 @@ struct PlaylistEntry {
         if (!thumbnail.empty()) j["thumbnail"] = thumbnail;
         if (!author.empty()) j["author"] = author;
         if (!upload_date.empty()) j["uploadDate"] = upload_date;
+        if (!subscriber_text.empty()) j["subscriberText"] = subscriber_text;
+        if (verified) j["verified"] = true;
         return j;
     }
 };

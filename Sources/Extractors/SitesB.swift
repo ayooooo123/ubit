@@ -287,6 +287,53 @@ public struct RumbleExtractor: SiteExtractor {
         let html = String(decoding: data, as: UTF8.self)
         let finalURL = resp.url?.absoluteString ?? url.absoluteString
 
+        if isSearch && url.path.lowercased().contains("/search/channel") {
+            var avatars: [String: String] = [:]
+            if let rx = try? NSRegularExpression(pattern: "i\\.(user-image--img--id-\\d+)\\s*\\{[^}]*background-image:\\s*url\\(([^)]+)\\)", options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+                let ns = html as NSString
+                for m in rx.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+                    let cls = ns.substring(with: m.range(at: 1))
+                    var u = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+                    if u.hasPrefix("//") { u = "https:" + u }
+                    if u.hasPrefix("http://") || u.hasPrefix("https://") { avatars[cls] = u }
+                }
+            }
+            var chEntries: [PlaylistEntry] = []
+            var chSeen = Set<String>()
+            var pos = html.startIndex
+            while chEntries.count < 100,
+                  let aStart = html.range(of: "<article", range: pos..<html.endIndex),
+                  let aEnd = html.range(of: "</article>", range: aStart.upperBound..<html.endIndex) {
+                pos = aEnd.upperBound
+                let card = String(html[aStart.lowerBound..<aEnd.lowerBound])
+                guard var rel = ExtractorUtils.firstMatch("href=\"(/(?:c|user)/[^\"?#]+)", in: card) else { continue }
+                while rel.count > 1 && rel.hasSuffix("/") { rel.removeLast() }
+                let cid = String(rel.dropFirst())
+                guard chSeen.insert(cid.lowercased()).inserted else { continue }
+                let slug = cid.split(separator: "/").dropFirst().first.map(String.init) ?? cid
+                let rawName = ExtractorUtils.firstMatch("<h3[^>]*>.*?<span[^>]*>([^<]+)</span>", in: card, options: [.dotMatchesLineSeparators]) ?? slug
+                let name = SponsorAndSubtitles.decodeHTMLEntities(rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+                let imgCls = ExtractorUtils.firstMatch("(user-image--img--id-\\d+)", in: card)
+                let thumb = imgCls.flatMap { avatars[$0] }
+                let folCount = ExtractorUtils.firstMatch("([0-9][0-9.,]*[KMBkmb]?)(?:&nbsp;|\\s)+Followers?", in: card, options: [.caseInsensitive])
+                let subText = folCount.map { "\($0) followers" }
+                let verified = card.contains("verification-badge-icon")
+                chEntries.append(PlaylistEntry(
+                    id: cid,
+                    title: name.isEmpty ? slug : name,
+                    url: "https://rumble.com/\(cid)",
+                    thumbnail: thumb,
+                    author: slug,
+                    subscriberText: subText,
+                    verified: verified ? true : nil
+                ))
+            }
+            guard !chEntries.isEmpty else {
+                throw ExtractorError.notFound("Rumble search returned no channels for this query.")
+            }
+            return MediaInfo(id: "search-channel", title: "Rumble channels", site: "Rumble", webpageURL: finalURL, entries: chEntries)
+        }
+
         var info = MediaInfo(id: "channel", title: "Rumble channel", site: "Rumble", webpageURL: finalURL)
         var entries: [PlaylistEntry] = []
         var seen = Set<String>()

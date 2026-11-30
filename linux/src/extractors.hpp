@@ -374,8 +374,190 @@ struct RumbleExtractor {
         return total;
     }
 
+    static std::map<std::string, std::string> parse_avatar_css(const std::string& html) {
+        std::map<std::string, std::string> out;
+        static const std::string kPrefix = "user-image--img--id-";
+        size_t pos = 0;
+        while (true) {
+            pos = html.find(kPrefix, pos);
+            if (pos == std::string::npos) break;
+            size_t id_end = pos + kPrefix.size();
+            while (id_end < html.size() && std::isdigit((unsigned char)html[id_end])) ++id_end;
+            if (id_end == pos + kPrefix.size()) { pos += kPrefix.size(); continue; }
+            std::string cls = html.substr(pos, id_end - pos);
+            size_t brace = html.find('{', id_end);
+            size_t close = brace == std::string::npos ? std::string::npos : html.find('}', brace);
+            if (brace != std::string::npos && close != std::string::npos && brace - id_end < 32 && close - brace < 600) {
+                std::string block = html.substr(brace + 1, close - brace - 1);
+                size_t up = block.find("url(");
+                if (up != std::string::npos) {
+                    size_t us = up + 4;
+                    size_t ue = block.find(')', us);
+                    if (ue != std::string::npos) {
+                        std::string u = strutil::trim(block.substr(us, ue - us));
+                        if (u.size() >= 2 && ((u.front() == '"' && u.back() == '"') || (u.front() == '\'' && u.back() == '\''))) {
+                            u = u.substr(1, u.size() - 2);
+                        }
+                        if (u.rfind("//", 0) == 0) u = "https:" + u;
+                        if (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0) {
+                            out[cls] = u;
+                        }
+                    }
+                }
+            }
+            pos = id_end;
+        }
+        return out;
+    }
+
+    static std::string parse_follower_text(const std::string& card) {
+        std::string low = strutil::to_lower(card);
+        size_t pos = 0;
+        while (true) {
+            pos = low.find("follower", pos);
+            if (pos == std::string::npos) return "";
+            // Walk backward over whitespace and &nbsp; entities.
+            size_t end = pos;
+            while (end > 0) {
+                if (std::isspace((unsigned char)card[end - 1])) { --end; continue; }
+                if (end >= 6 && strutil::to_lower(card.substr(end - 6, 6)) == "&nbsp;") { end -= 6; continue; }
+                break;
+            }
+            size_t start = end;
+            while (start > 0) {
+                char c = card[start - 1];
+                if (std::isdigit((unsigned char)c) || c == ',' || c == '.' ||
+                    c == 'K' || c == 'k' || c == 'M' || c == 'm' || c == 'B' || c == 'b') {
+                    --start;
+                } else {
+                    break;
+                }
+            }
+            if (start < end && std::isdigit((unsigned char)card[start])) {
+                std::string num = card.substr(start, end - start);
+                bool plural = (pos + 8 < low.size() && low[pos + 8] == 's');
+                return num + (plural ? " followers" : " follower");
+            }
+            pos += 8;
+        }
+    }
+
+    static MediaInfo channel_search_listing(const std::string& in, const HTTPClient& client) {
+        const std::map<std::string, std::string> nav_headers{
+            {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+            {"Accept-Language", "en-US,en;q=0.9"},
+            {"Sec-Fetch-Mode", "navigate"},
+            {"Sec-Fetch-Dest", "document"},
+            {"Sec-Fetch-Site", "none"},
+            {"Upgrade-Insecure-Requests", "1"},
+        };
+        auto r = fetch_cleared(client, in, nav_headers);
+        const std::string html = r.text();
+
+        MediaInfo info;
+        info.site = "Rumble";
+        info.webpage_url = r.final_url.empty() ? in : r.final_url;
+        info.id = "search-channel";
+        info.title = "Rumble channels";
+
+        auto avatars = parse_avatar_css(html);
+        std::set<std::string> seen;
+        size_t at = 0;
+        while (info.entries.size() < 100) {
+            at = html.find("<article", at);
+            if (at == std::string::npos) break;
+            size_t end = html.find("</article>", at);
+            if (end == std::string::npos) break;
+            std::string card = html.substr(at, end - at);
+            at = end + 10;
+
+            std::string rel;
+            size_t hp = 0;
+            while (true) {
+                hp = card.find("href=\"", hp);
+                if (hp == std::string::npos) break;
+                size_t hs = hp + 6;
+                size_t he = card.find('"', hs);
+                if (he == std::string::npos) break;
+                std::string cand = card.substr(hs, he - hs);
+                hp = he + 1;
+                if (cand.rfind("/c/", 0) == 0 || cand.rfind("/user/", 0) == 0) {
+                    rel = cand;
+                    break;
+                }
+            }
+            if (rel.empty()) continue;
+            if (auto qm = rel.find('?'); qm != std::string::npos) rel.resize(qm);
+            if (auto fm = rel.find('#'); fm != std::string::npos) rel.resize(fm);
+            while (rel.size() > 1 && rel.back() == '/') rel.pop_back();
+            std::string cid = rel.substr(1); // "c/nickjfuentes" or "user/..."
+            std::string key = strutil::to_lower(cid);
+            if (cid.size() < 3 || !seen.insert(key).second) continue;
+
+            std::string slug = cid;
+            if (auto sl = cid.find('/'); sl != std::string::npos) slug = cid.substr(sl + 1);
+
+            std::string name;
+            size_t h3 = card.find("<h3");
+            if (h3 != std::string::npos) {
+                size_t h3_end = card.find("</h3>", h3);
+                std::string h3_seg = h3_end == std::string::npos ? card.substr(h3) : card.substr(h3, h3_end - h3);
+                size_t sp = h3_seg.find("<span");
+                if (sp != std::string::npos) {
+                    size_t gt = h3_seg.find('>', sp);
+                    size_t se = gt == std::string::npos ? std::string::npos : h3_seg.find('<', gt + 1);
+                    if (gt != std::string::npos && se != std::string::npos) {
+                        name = strutil::trim(strutil::decode_html(h3_seg.substr(gt + 1, se - gt - 1)));
+                    }
+                }
+            }
+            if (name.empty()) name = slug;
+
+            std::string thumb;
+            size_t ip = card.find("user-image--img--id-");
+            if (ip != std::string::npos) {
+                size_t ie = ip + 20;
+                while (ie < card.size() && std::isdigit((unsigned char)card[ie])) ++ie;
+                auto it = avatars.find(card.substr(ip, ie - ip));
+                if (it != avatars.end()) thumb = it->second;
+            }
+            if (thumb.empty()) {
+                size_t img = card.find("<img");
+                if (img != std::string::npos) {
+                    size_t sp = card.find("src=\"", img);
+                    if (sp != std::string::npos && sp - img < 400) {
+                        size_t ss = sp + 5, se = card.find('"', ss);
+                        if (se != std::string::npos) {
+                            std::string u = card.substr(ss, se - ss);
+                            if (u.rfind("//", 0) == 0) u = "https:" + u;
+                            if (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0) thumb = u;
+                        }
+                    }
+                }
+            }
+
+            PlaylistEntry en;
+            en.id = cid;
+            en.title = name;
+            en.url = "https://rumble.com/" + cid;
+            en.thumbnail = thumb;
+            en.author = slug;
+            en.subscriber_text = parse_follower_text(card);
+            en.verified = card.find("verification-badge-icon") != std::string::npos;
+            info.entries.push_back(std::move(en));
+        }
+
+        if (info.entries.empty()) {
+            throw std::runtime_error("Rumble search returned no channels for this query.");
+        }
+        return info;
+    }
+
     static MediaInfo listing(const ParsedURL& u, const std::string& in, const HTTPClient& client,
                              bool is_search) {
+        if (is_search && strutil::to_lower(u.path).find("/search/channel") != std::string::npos) {
+            return channel_search_listing(in, client);
+        }
         const std::map<std::string, std::string> nav_headers{
             {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
             {"Accept-Language", "en-US,en;q=0.9"},

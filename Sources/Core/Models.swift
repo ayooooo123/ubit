@@ -176,7 +176,9 @@ public struct PlaylistEntry: Codable, Sendable {
     public var thumbnail: String?
     public var author: String?
     public var uploadDate: String?
-    public init(id: String, title: String, url: String, duration: Double? = nil, thumbnail: String? = nil, author: String? = nil, uploadDate: String? = nil) {
+    public var subscriberText: String?
+    public var verified: Bool?
+    public init(id: String, title: String, url: String, duration: Double? = nil, thumbnail: String? = nil, author: String? = nil, uploadDate: String? = nil, subscriberText: String? = nil, verified: Bool? = nil) {
         self.id = id
         self.title = title
         self.url = url
@@ -184,6 +186,8 @@ public struct PlaylistEntry: Codable, Sendable {
         self.thumbnail = thumbnail
         self.author = author
         self.uploadDate = uploadDate
+        self.subscriberText = subscriberText
+        self.verified = verified
     }
 }
 

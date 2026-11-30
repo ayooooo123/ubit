@@ -263,30 +263,6 @@ public struct RumbleExtractor: SiteExtractor {
         )
     }
 
-    /// Channel tabs carry the listing as `<script type="application/json">{"items":[...]}`;
-    /// search results are `video-item` articles.
-    private static func balancedJSON(in text: String, from start: String.Index) -> String? {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        var i = start
-        while i < text.endIndex {
-            let c = text[i]
-            if inString {
-                if escaped { escaped = false }
-                else if c == "\\" { escaped = true }
-                else if c == "\"" { inString = false }
-            } else if c == "\"" { inString = true }
-            else if c == "{" { depth += 1 }
-            else if c == "}" {
-                depth -= 1
-                if depth == 0 { return String(text[start...i]) }
-            }
-            i = text.index(after: i)
-        }
-        return nil
-    }
-
     private static func clockSeconds(_ text: String) -> Double {
         var total = 0.0
         for part in text.split(separator: ":") {
@@ -315,18 +291,16 @@ public struct RumbleExtractor: SiteExtractor {
         var entries: [PlaylistEntry] = []
         var seen = Set<String>()
 
-        func add(_ vid: String, _ title: String, _ link: String, _ duration: Double, _ thumb: String?, _ author: String?) {
+        func add(_ vid: String, _ title: String, _ link: String, _ duration: Double, _ thumb: String?, _ author: String?, _ uploadDate: String? = nil) {
             guard ExtractorUtils.firstMatch("^(v[a-z0-9]{2,})$", in: vid) != nil else { return }
             guard seen.insert(vid).inserted else { return }
-            entries.append(PlaylistEntry(id: vid, title: SponsorAndSubtitles.decodeHTMLEntities(title), url: link, duration: duration > 0 ? duration : nil, thumbnail: thumb, author: author))
+            entries.append(PlaylistEntry(id: vid, title: SponsorAndSubtitles.decodeHTMLEntities(title), url: link, duration: duration > 0 ? duration : nil, thumbnail: thumb, author: author, uploadDate: uploadDate))
         }
 
         var searchFrom = html.startIndex
-        while let tag = html.range(of: "application/json", range: searchFrom..<html.endIndex),
-              let open = html[tag.upperBound...].firstIndex(of: "{") {
-            searchFrom = html.index(after: open)
-            guard let blob = balancedJSON(in: html, from: open),
-                  let obj = try? JSONSerialization.jsonObject(with: Data(blob.utf8)) as? [String: Any],
+        while let tag = html.range(of: "application/json", range: searchFrom..<html.endIndex) {
+            searchFrom = tag.upperBound
+            guard let obj = ExtractorUtils.extractJSONAfter("<script type=\"application/json\">", in: String(html[html.index(tag.lowerBound, offsetBy: -24)...])) as? [String: Any],
                   let items = obj["items"] as? [[String: Any]] else { continue }
             for item in items where (item["object_type"] as? String) == "video" {
                 let link = item["url"] as? String ?? ""
@@ -334,7 +308,7 @@ public struct RumbleExtractor: SiteExtractor {
                 let author = ((item["by"] as? [String: Any])?["name"] as? String)
                 if !isSearch, let a = author, info.title == "Rumble channel" { info.title = a; info.author = a }
                 add(vid, item["title"] as? String ?? "", link, (item["duration"] as? NSNumber)?.doubleValue ?? 0,
-                    item["thumb"] as? String, author)
+                    item["thumb"] as? String, author, item["upload_date"] as? String)
             }
         }
 
@@ -351,7 +325,8 @@ public struct RumbleExtractor: SiteExtractor {
                 let title = ExtractorUtils.firstMatch("video-item--title>([^<]+)<", in: window) ?? vid
                 let clock = ExtractorUtils.firstMatch("data-value=\"([0-9:]+)\"", in: window) ?? ""
                 let thumb = ExtractorUtils.firstMatch("video-item--img[^>]*src=\"([^\"]+)\"", in: window, options: [.dotMatchesLineSeparators])
-                add(vid, title, link, clockSeconds(clock), thumb, nil)
+                let author = ExtractorUtils.firstMatch("video-item--by-a[^>]*>\\s*<div class=ellipsis-1>([^<]+)<", in: window, options: [.dotMatchesLineSeparators])
+                add(vid, title, link, clockSeconds(clock), thumb, author)
             }
         }
 

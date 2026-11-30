@@ -333,26 +333,6 @@ struct RumbleExtractor {
         return r;
     }
 
-    /// Channel and search pages list videos in `<script type="application/json">{"items":[...]}`
-    /// on channel tabs, and as `video-item` articles on search results.
-    static std::string json_object_at(const std::string& s, size_t start) {
-        int depth = 0;
-        bool instr = false, esc = false;
-        for (size_t i = start; i < s.size(); ++i) {
-            char c = s[i];
-            if (instr) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') instr = false;
-            } else if (c == '"') instr = true;
-            else if (c == '{') ++depth;
-            else if (c == '}') {
-                if (--depth == 0) return s.substr(start, i - start + 1);
-            }
-        }
-        return "";
-    }
-
     /// `/v7hx052-some-slug.html` -> `v7hx052`
     static std::string video_id_from_link(const std::string& link) {
         size_t p = link.find("/v");
@@ -426,13 +406,9 @@ struct RumbleExtractor {
         while (info.entries.size() < 100) {
             tag = html.find("application/json", tag);
             if (tag == std::string::npos) break;
-            size_t open = html.find('{', tag);
-            if (open == std::string::npos) break;
-            std::string blob = json_object_at(html, open);
-            tag = open + 1;
-            if (blob.empty()) continue;
-            Json j;
-            try { j = Json::parse(blob); } catch (...) { continue; }
+            Json j = strutil::json_after("<script type=\"application/json\">", html.substr(tag));
+            tag += 17;
+            if (!j.is_obj()) continue;
             const Json& items = j["items"];
             if (!items.is_arr()) continue;
             for (const auto& item : items.a) {
@@ -465,6 +441,17 @@ struct RumbleExtractor {
                 size_t ts = tp + 18, te = html.find('<', ts);
                 if (te != std::string::npos) title = html.substr(ts, te - ts);
             }
+            std::string author;
+            static const std::string kByA = "video-item--by-a", kByAInner = "<div class=ellipsis-1>";
+            size_t bp = html.find(kByA, at);
+            if (bp != std::string::npos && bp < window_end) {
+                size_t dp0 = html.find(kByAInner, bp);
+                if (dp0 != std::string::npos && dp0 < window_end) {
+                    size_t gt = dp0 + kByAInner.size();
+                    size_t ae = html.find('<', gt);
+                    if (ae != std::string::npos) author = html.substr(gt, ae - gt);
+                }
+            }
             size_t dp = html.find("data-value=\"", at);
             if (dp != std::string::npos && dp < window_end) {
                 size_t ds = dp + 12, de = html.find('"', ds);
@@ -478,7 +465,7 @@ struct RumbleExtractor {
                     if (se != std::string::npos) thumb = html.substr(ss, se - ss);
                 }
             }
-            push_entry(info, vid, title, link, clock_seconds(clock), thumb, "");
+            push_entry(info, vid, title, link, clock_seconds(clock), thumb, author);
             at += 16;
         }
 

@@ -353,11 +353,46 @@ public struct RumbleExtractor: SiteExtractor {
             for item in items where (item["object_type"] as? String) == "video" {
                 let link = item["url"] as? String ?? ""
                 let vid = item["permalink_id"] as? String ?? ExtractorUtils.firstMatch("/(v[a-z0-9]+)-", in: link, options: [.caseInsensitive]) ?? ""
-                let author = ((item["by"] as? [String: Any])?["name"] as? String)
-                if !isSearch, let a = author, info.title == "Rumble channel" { info.title = a; info.author = a }
+                let byObj = item["by"] as? [String: Any]
+                let author = byObj?["name"] as? String
+                if !isSearch, let a = author {
+                    if info.title == "Rumble channel" { info.title = a }
+                    if info.author == nil { info.author = a }
+                    if info.thumbnail == nil, let av = byObj?["thumb"] as? String, !av.isEmpty { info.thumbnail = av }
+                    if info.verified != true, (byObj?["verified_badge"] as? Bool) == true { info.verified = true }
+                    if info.subscriberText == nil, let fol = (byObj?["followers"] as? NSNumber)?.int64Value, fol > 0 {
+                        let nf = NumberFormatter()
+                        nf.numberStyle = .decimal
+                        let formatted = nf.string(from: NSNumber(value: fol)) ?? String(fol)
+                        info.subscriberText = "\(formatted) \(fol == 1 ? "follower" : "followers")"
+                    }
+                }
+                let before = entries.count
                 add(vid, item["title"] as? String ?? "", link, (item["duration"] as? NSNumber)?.doubleValue ?? 0,
                     item["thumb"] as? String, author, item["upload_date"] as? String)
+                if entries.count > before {
+                    let idx = entries.count - 1
+                    if let vc = (item["views"] as? NSNumber)?.int64Value, vc > 0 { entries[idx].viewCount = vc }
+                    if let lc = ((item["rumble_votes"] as? [String: Any])?["num_votes_up"] as? NSNumber)?.int64Value, lc > 0 { entries[idx].likeCount = lc }
+                    if let cc = ((item["comments"] as? [String: Any])?["count"] as? NSNumber)?.int64Value, cc > 0 { entries[idx].commentCount = cc }
+                    if let vh = (item["video_height"] as? NSNumber)?.intValue, vh > 0 { entries[idx].height = vh }
+                    if (item["live"] as? Bool) == true { entries[idx].isLive = true }
+                    if let wn = (item["watching_now"] as? NSNumber)?.int64Value, wn > 0 { entries[idx].watchingNow = wn }
+                }
             }
+        }
+        if !isSearch {
+            let curPage = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "page" })?.value.flatMap(Int.init) ?? 1
+            var maxPage = 1
+            if let rx = try? NSRegularExpression(pattern: "page=([0-9]{1,5})", options: []) {
+                let ns = html as NSString
+                for m in rx.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+                    if let p = Int(ns.substring(with: m.range(at: 1))), p > maxPage, p <= 5000 { maxPage = p }
+                }
+            }
+            if maxPage > 1 { info.totalPages = maxPage }
+            if maxPage > curPage { info.nextPage = curPage + 1 }
         }
 
         if entries.isEmpty {
@@ -425,8 +460,8 @@ public struct RumbleExtractor: SiteExtractor {
                 webpageURL = finalU.absoluteString
             }
             let html = String(data: htmlData, encoding: .utf8) ?? String(decoding: htmlData, as: UTF8.self)
-            let pageID = ExtractorUtils.firstMatch("\"video\"\\s*:\\s*\"(v[a-z0-9]+)\"", in: html, options: [.caseInsensitive])
-                ?? ExtractorUtils.firstMatch("\"embedUrl\"\\s*:\\s*\"https?:\\\\?/\\\\?/[^\"']*rumble\\.com\\\\?/embed\\\\?/(v[a-z0-9]+)", in: html, options: [.caseInsensitive])
+            let pageID = ExtractorUtils.firstMatch("\"embedUrl\"\\s*:\\s*\"https?:\\\\?/\\\\?/[^\"']*rumble\\.com\\\\?/embed\\\\?/(v[a-z0-9]+)", in: html, options: [.caseInsensitive])
+                ?? ExtractorUtils.firstMatch("\"video\"\\s*:\\s*\"(v[a-z0-9]+)\"", in: html, options: [.caseInsensitive])
             guard let extractedID = pageID else {
                 throw ExtractorError.notFound("Could not find a Rumble video ID on this page.")
             }

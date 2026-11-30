@@ -553,6 +553,51 @@ struct RumbleExtractor {
         return info;
     }
 
+    static std::string format_commas(int64_t n) {
+        if (n <= 0) return "";
+        std::string s = std::to_string(n);
+        std::string out;
+        int rem = (int)(s.size() % 3);
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (i > 0 && ((int)i - rem) % 3 == 0) out.push_back(',');
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+
+    static int parse_query_page(const std::string& query) {
+        size_t pos = 0;
+        while (pos < query.size()) {
+            size_t amp = query.find('&', pos);
+            std::string pair = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+            if (pair.rfind("page=", 0) == 0) {
+                int p = std::atoi(pair.c_str() + 5);
+                if (p > 0) return p;
+            }
+            if (amp == std::string::npos) break;
+            pos = amp + 1;
+        }
+        return 1;
+    }
+
+    static int parse_max_paginator_page(const std::string& html) {
+        int max_p = 1;
+        size_t pos = 0;
+        while (true) {
+            pos = html.find("page=", pos);
+            if (pos == std::string::npos) break;
+            size_t s = pos + 5;
+            size_t e = s;
+            while (e < html.size() && std::isdigit((unsigned char)html[e]) && e - s < 6) ++e;
+            if (e > s) {
+                int p = std::atoi(html.substr(s, e - s).c_str());
+                if (p > max_p && p <= 5000) max_p = p;
+            }
+            pos = s;
+        }
+        return max_p;
+    }
+
     static MediaInfo listing(const ParsedURL& u, const std::string& in, const HTTPClient& client,
                              bool is_search) {
         if (is_search && strutil::to_lower(u.path).find("/search/channel") != std::string::npos) {
@@ -584,7 +629,7 @@ struct RumbleExtractor {
         info.id = is_search ? "search" : (handle.empty() ? "channel" : handle);
         info.title = is_search ? "Rumble search" : (handle.empty() ? "Rumble channel" : handle);
 
-        // Channel tabs embed the listing as JSON.
+        // Channel tabs embed the listing as JSON with rich per-video & channel metadata.
         static const std::string kJsonTag = "<script type=\"application/json\">";
         size_t tag = 0;
         while (info.entries.size() < 100) {
@@ -599,11 +644,40 @@ struct RumbleExtractor {
                 if (item["object_type"].str() != "video") continue;
                 std::string vid = item["permalink_id"].str();
                 if (vid.empty()) vid = video_id_from_link(item["url"].str());
-                std::string by = item["by"]["name"].str();
-                if (!by.empty() && handle.empty()) info.title = by;
+                const Json& by_obj = item["by"];
+                std::string by = by_obj["name"].str();
+                if (!is_search && !by.empty()) {
+                    if (info.author.empty()) info.author = by;
+                    if (info.title == handle || info.title == "Rumble channel") info.title = by;
+                    if (info.thumbnail.empty()) {
+                        std::string av = by_obj["thumb"].str();
+                        if (!av.empty()) info.thumbnail = av;
+                    }
+                    if (!info.verified && by_obj["verified_badge"].b) info.verified = true;
+                    if (info.subscriber_text.empty()) {
+                        int64_t fol = by_obj["followers"].i64();
+                        if (fol > 0) info.subscriber_text = format_commas(fol) + (fol == 1 ? " follower" : " followers");
+                    }
+                }
+                size_t before = info.entries.size();
                 push_entry(info, vid, item["title"].str(), item["url"].str(), item["duration"].dbl(),
                            item["thumb"].str(), by, item["upload_date"].str());
+                if (info.entries.size() > before) {
+                    auto& en = info.entries.back();
+                    en.view_count = item["views"].i64();
+                    en.like_count = item["rumble_votes"]["num_votes_up"].i64();
+                    en.comment_count = item["comments"]["count"].i64();
+                    en.height = (int)item["video_height"].i64();
+                    en.is_live = item["live"].b;
+                    en.watching_now = item["watching_now"].i64();
+                }
             }
+        }
+        if (!is_search) {
+            int cur_page = parse_query_page(u.query);
+            int max_page = parse_max_paginator_page(html);
+            if (max_page > 1) info.total_pages = max_page;
+            if (max_page > cur_page) info.next_page = cur_page + 1;
         }
 
         // Search results are server-rendered articles.
@@ -679,8 +753,11 @@ struct RumbleExtractor {
     }
 
     static std::string page_video_id(const std::string& html) {
+        if (std::string eu = strutil::find_json_field(html, "embedUrl"); !eu.empty()) {
+            if (std::string v = strutil::find_rumble_embed(eu); valid_vid(v)) return v;
+        }
+        if (std::string v = strutil::find_rumble_embed(html); valid_vid(v)) return v;
         if (std::string v = strutil::find_json_field(html, "video"); valid_vid(v)) return v;
-        if (std::string v = strutil::find_rumble_embed(html); !v.empty()) return v;
         return "";
     }
 

@@ -223,7 +223,375 @@ inline std::string unix_to_date(int64_t ts) {
     return buf;
 }
 
+/// Returns the video id of the first `rumble.com/embed/v<id>` link in `html`, or "".
+inline std::string find_rumble_embed(const std::string& html) {
+    std::string low = to_lower(html);
+    size_t pos = 0;
+    const std::string needle = "rumble.com/embed/";
+    while ((pos = low.find(needle, pos)) != std::string::npos) {
+        size_t i = pos + needle.size();
+        std::string id;
+        while (i < low.size() && ((low[i] >= 'a' && low[i] <= 'z') || (low[i] >= '0' && low[i] <= '9'))) id.push_back(low[i++]);
+        if (id.size() >= 2 && id[0] == 'v') return id;
+        pos = i > pos ? i : pos + 1;
+    }
+    return "";
+}
+
 } // namespace strutil
+
+// MARK: - Rumble (cookie clearance, page/video id split, live HLS)
+
+struct RumbleExtractor {
+    static constexpr const char* kBase = "https://rumble.com/";
+
+    /// A Cloudflare challenge can arrive with HTTP 200, so the body decides.
+    static bool is_challenge(const std::string& body) {
+        if (body.size() > 200000) return false;
+        std::string head = body.substr(0, 4096);
+        size_t i = 0;
+        while (i < head.size() && std::isspace((unsigned char)head[i])) ++i;
+        if (i < head.size() && head[i] == '{') return false; // JSON payload, not a page
+        std::string low = strutil::to_lower(head);
+        return low.find("just a moment") != std::string::npos || low.find("cf-chl") != std::string::npos;
+    }
+
+    static std::runtime_error blocked() {
+        return std::runtime_error("Rumble blocked this request with a Cloudflare challenge. Export cookies from a browser tab on rumble.com and pass --cookies <file>.");
+    }
+
+    /// Follows redirects by hand so `Set-Cookie` from each hop (Cloudflare sends RNSC on a 307)
+    /// is sent on the next request. The static vault is merged in unless `use_vault` is false:
+    /// cookies exported from another TLS client can fail Cloudflare's binding check.
+    static HTTPResponse fetch_jar(const HTTPClient& client, const std::string& start,
+                                  const std::map<std::string, std::string>& hdrs,
+                                  std::map<std::string, std::string>& jar, bool use_vault = true,
+                                  int max_hops = 6) {
+        std::string cur = start;
+        for (int hop = 0; hop <= max_hops; ++hop) {
+            ParsedURL u = ParsedURL::parse(cur);
+            std::map<std::string, std::string> h = hdrs;
+            std::string cookie = use_vault ? client.cookies.header_for(u) : std::string();
+            for (const auto& kv : jar) {
+                if (cookie.find(kv.first + "=") != std::string::npos) continue;
+                if (!cookie.empty()) cookie += "; ";
+                cookie += kv.first + "=" + kv.second;
+            }
+            if (!cookie.empty()) h["Cookie"] = cookie;
+            auto r = client.stream_request(cur, "GET", h, "", true, nullptr, 0);
+            std::string sc = r.header("set-cookie");
+            if (!sc.empty() && r.status < 400) {
+                if (auto semi = sc.find(';'); semi != std::string::npos) sc.resize(semi);
+                if (auto eq = sc.find('='); eq != std::string::npos && eq > 0) {
+                    jar[sc.substr(0, eq)] = sc.substr(eq + 1);
+                }
+            }
+            std::string loc = r.header("location");
+            if ((r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) && !loc.empty()) {
+                cur = u.resolve(loc);
+                continue;
+            }
+            r.final_url = cur;
+            return r;
+        }
+        HTTPResponse err;
+        err.status = -1;
+        err.final_url = cur;
+        return err;
+    }
+
+    /// Tries without the imported vault first (cookies from another TLS client fail the binding
+    /// check), then once with it after a site-root GET.
+    static HTTPResponse fetch_cleared(const HTTPClient& client, const std::string& url,
+                                      const std::map<std::string, std::string>& hdrs = {}) {
+        auto is_block = [](const HTTPResponse& r) {
+            return r.status == 403 || (r.status >= 200 && r.status < 300 && is_challenge(r.text()));
+        };
+        std::map<std::string, std::string> jar;
+        auto r = fetch_jar(client, url, hdrs, jar, false);
+        if (is_block(r)) {
+            std::map<std::string, std::string> bjar;
+            (void)fetch_jar(client, kBase, {}, bjar, false);
+            jar.clear();
+            r = fetch_jar(client, url, hdrs, jar);
+        }
+        if (r.status < 200 || r.status >= 300 || is_challenge(r.text())) throw blocked();
+        return r;
+    }
+
+    static bool valid_vid(const std::string& s) {
+        if (s.size() < 2 || s[0] != 'v') return false;
+        for (size_t i = 1; i < s.size(); ++i) {
+            char c = s[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return false;
+        }
+        return true;
+    }
+
+    static std::string id_from_path(const std::string& path) {
+        const std::string pre = "/embed/";
+        if (path.rfind(pre, 0) != 0) return "";
+        std::string rest = path.substr(pre.size());
+        auto slash = rest.find('/');
+        std::string cand = slash == std::string::npos ? rest : rest.substr(0, slash);
+        return valid_vid(cand) ? cand : "";
+    }
+
+    static std::string page_video_id(const std::string& html) {
+        if (std::string v = strutil::find_json_field(html, "video"); valid_vid(v)) return v;
+        if (std::string v = strutil::find_rumble_embed(html); !v.empty()) return v;
+        return "";
+    }
+
+    static MediaInfo extract(const ParsedURL& u, const std::string& in, const HTTPClient& client) {
+        std::string vid = id_from_path(u.path);
+        std::string webpage = in;
+        if (vid.empty()) {
+            const std::map<std::string, std::string> nav_headers{
+                {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                {"Accept-Language", "en-US,en;q=0.9"},
+                {"Sec-Fetch-Mode", "navigate"},
+                {"Sec-Fetch-Dest", "document"},
+                {"Sec-Fetch-Site", "none"},
+                {"Upgrade-Insecure-Requests", "1"},
+            };
+            auto r = fetch_cleared(client, in, nav_headers);
+            webpage = r.final_url.empty() ? in : r.final_url;
+            vid = page_video_id(r.text());
+            if (vid.empty()) throw std::runtime_error("Could not find a Rumble video ID on this page.");
+        }
+
+        const std::map<std::string, std::string> api_headers{{"Referer", webpage}};
+        Json obj;
+        bool have = false;
+        std::string last_error;
+        for (const char* ep : {"u3", "u2", "u1"}) {
+            try {
+                auto r = fetch_cleared(client, std::string("https://rumble.com/embedJS/") + ep +
+                                                   "/?request=video&ver=2&v=" + vid, api_headers);
+                Json j = Json::parse(r.text());
+                if (j.is_obj() && (j.has("u") || j.has("ua") || j.has("title"))) { obj = j; have = true; break; }
+            } catch (const std::exception& e) {
+                last_error = e.what();
+                if (last_error.find("Cloudflare challenge") != std::string::npos) throw;
+            }
+        }
+        if (!have) throw std::runtime_error(last_error.empty() ? "Rumble embed API returned no video data for " + vid : last_error);
+
+        const bool is_live = obj["live"].i64() != 0;
+        const double top_fps = obj["fps"].dbl();
+
+        MediaInfo info;
+        info.id = vid;
+        info.site = "Rumble";
+        info.webpage_url = webpage;
+        info.author = obj["author"]["name"].str();
+        info.thumbnail = obj["i"].str();
+        info.is_live = is_live;
+        if (!is_live) info.duration = obj["duration"].dbl();
+        std::string pub = obj["pubDate"].str();
+        if (pub.size() >= 10) info.upload_date = pub.substr(0, 10);
+        std::string title = strutil::trim(strutil::decode_html(obj["title"].str()));
+        info.title = title.empty() ? vid : title;
+
+        std::vector<std::string> seen_urls, used_ids;
+        auto seen = [](const std::vector<std::string>& v, const std::string& s) {
+            return std::find(v.begin(), v.end(), s) != v.end();
+        };
+        auto unique_id = [&used_ids](const std::string& base) {
+            if (std::find(used_ids.begin(), used_ids.end(), base) == used_ids.end()) {
+                used_ids.push_back(base);
+                return base;
+            }
+            for (int n = 2;; ++n) {
+                std::string cand = base + "-" + std::to_string(n);
+                if (std::find(used_ids.begin(), used_ids.end(), cand) == used_ids.end()) {
+                    used_ids.push_back(cand);
+                    return cand;
+                }
+            }
+        };
+
+        auto add_stream = [&](const std::string& kind, const std::string& res_key, const Json& item) {
+            std::string url = item["url"].str();
+            if (url.empty()) return;
+            if (url.rfind("//", 0) == 0) url = "https:" + url;
+            std::string kind_low = strutil::to_lower(kind);
+            std::string probe = url;
+            if (auto q = probe.find('?'); q != std::string::npos) probe.resize(q);
+            std::string url_ext;
+            if (auto dot = probe.rfind('.'); dot != std::string::npos && probe.find('/', dot) == std::string::npos) {
+                url_ext = strutil::to_lower(probe.substr(dot + 1));
+            }
+            if (kind_low == "tar" || url_ext == "tar") return;
+            if (seen(seen_urls, url)) return;
+
+            const Json& meta = item["meta"];
+            int mw = (int)meta["w"].i64();
+            int mh = (int)meta["h"].i64();
+            int key_h = std::atoi(res_key.c_str());
+            int width = mw > 0 ? mw : 0;
+            int height = mh > 0 ? mh : (key_h > 0 ? key_h : 0);
+            int64_t bitrate = meta["bitrate"].i64();
+            if (bitrate > 0 && bitrate < 100000) bitrate *= 1000; // Rumble reports kbps
+            int64_t filesize = meta["size"].i64();
+            bool item_live = is_live || (meta["live"].is_bool() && meta["live"].b);
+            bool hls = kind_low == "hls" || url_ext == "m3u8" || url.find(".m3u8") != std::string::npos;
+
+            if (hls) {
+                seen_urls.push_back(url);
+                auto hf = HLSEngine::extract_formats(client, url, api_headers, "hls");
+                if (!hf.empty()) {
+                    for (auto& f : hf) {
+                        if (seen(seen_urls, f.url)) continue;
+                        seen_urls.push_back(f.url);
+                        if (item_live) f.is_live = true;
+                        if (f.width == 0 && width > 0) f.width = width;
+                        if (f.height == 0 && height > 0) f.height = height;
+                        if (f.bitrate == 0 && bitrate > 0) f.bitrate = bitrate;
+                        if (f.fps == 0.0 && top_fps > 0.0) f.fps = top_fps;
+                        f.id = unique_id(f.id);
+                        info.formats.push_back(std::move(f));
+                    }
+                    return;
+                }
+                MediaFormat f;
+                f.id = unique_id("hls-" + (res_key.empty() ? (height > 0 ? std::to_string(height) + "p" : "auto") : res_key));
+                f.url = url;
+                f.ext = "mp4";
+                f.proto = "hls";
+                f.vcodec = "avc1";
+                f.acodec = "mp4a";
+                f.width = width;
+                f.height = height;
+                f.fps = top_fps;
+                f.bitrate = bitrate;
+                f.filesize = filesize;
+                f.headers = api_headers;
+                f.is_live = item_live;
+                info.formats.push_back(std::move(f));
+                return;
+            }
+
+            seen_urls.push_back(url);
+            MediaFormat f;
+            if (kind_low == "webm" || url_ext == "webm") {
+                f.ext = "webm"; f.vcodec = "vp9"; f.acodec = "opus";
+            } else if (kind_low == "mp4" || url_ext == "mp4") {
+                f.ext = "mp4"; f.vcodec = "avc1"; f.acodec = "mp4a";
+            } else if (kind_low == "audio" || url_ext == "m4a" || url_ext == "mp3" || url_ext == "opus" || url_ext == "ogg") {
+                f.ext = url_ext.empty() ? "m4a" : url_ext;
+                f.vcodec = "none";
+                f.acodec = f.ext == "mp3" ? "mp3" : (f.ext == "opus" ? "opus" : "mp4a");
+            } else {
+                f.ext = url_ext.empty() ? kind_low : url_ext;
+                f.vcodec = f.ext == "webm" ? "vp9" : "avc1";
+                f.acodec = f.ext == "webm" ? "opus" : "mp4a";
+            }
+            std::string base = kind_low;
+            if (!res_key.empty()) base += "-" + res_key;
+            else if (height > 0) base += "-" + std::to_string(height);
+            f.id = unique_id(base);
+            f.url = url;
+            f.width = width;
+            f.height = height;
+            f.fps = top_fps;
+            f.bitrate = bitrate;
+            f.filesize = filesize;
+            f.is_live = item_live;
+            info.formats.push_back(std::move(f));
+        };
+
+        auto append_kind = [&](const std::string& kind, const Json& kd) {
+            if (!kd.is_obj()) return;
+            std::string lk = strutil::to_lower(kind);
+            if (lk == "hls") {
+                size_t before = info.formats.size();
+                if (kd["auto"].is_obj()) add_stream(kind, "auto", kd["auto"]);
+                std::vector<std::string> keys;
+                for (const auto& kv : kd.o) if (kv.first != "auto") keys.push_back(kv.first);
+                std::sort(keys.begin(), keys.end(), [](const std::string& a, const std::string& b) {
+                    return std::atoi(a.c_str()) > std::atoi(b.c_str());
+                });
+                // The auto playlist already lists every variant when it is a master playlist.
+                if (info.formats.size() - before >= keys.size()) return;
+                for (const auto& rk : keys) if (kd[rk].is_obj()) add_stream(kind, rk, kd[rk]);
+            } else {
+                std::vector<std::string> keys;
+                for (const auto& kv : kd.o) keys.push_back(kv.first);
+                std::sort(keys.begin(), keys.end(), [](const std::string& a, const std::string& b) {
+                    return std::atoi(a.c_str()) > std::atoi(b.c_str());
+                });
+                for (const auto& rk : keys) if (kd[rk].is_obj()) add_stream(kind, rk, kd[rk]);
+            }
+        };
+
+        const Json& ua = obj["ua"];
+        if (ua.is_obj()) {
+            std::vector<std::string> kinds;
+            for (const auto& kv : ua.o) kinds.push_back(kv.first);
+            std::sort(kinds.begin(), kinds.end(), [&](const std::string& a, const std::string& b) {
+                auto rank = [&](const std::string& k) {
+                    std::string lk = strutil::to_lower(k);
+                    if (lk == "hls") return is_live ? 0 : 1;
+                    if (lk == "mp4") return is_live ? 1 : 0;
+                    if (lk == "webm") return 2;
+                    return 3;
+                };
+                int ra = rank(a), rb = rank(b);
+                return ra != rb ? ra < rb : a < b;
+            });
+            for (const auto& kind : kinds) append_kind(kind, ua[kind]);
+        }
+        const Json& ud = obj["u"];
+        if (ud.is_obj()) {
+            std::vector<std::string> kinds;
+            for (const auto& kv : ud.o) kinds.push_back(kv.first);
+            std::sort(kinds.begin(), kinds.end());
+            for (const auto& kind : kinds) {
+                const Json& item = ud[kind];
+                if (!item.is_obj()) continue;
+                add_stream(kind, "", item);
+            }
+        }
+
+        std::stable_sort(info.formats.begin(), info.formats.end(), [&](const MediaFormat& a, const MediaFormat& b) {
+            if (is_live && (a.proto == "hls") != (b.proto == "hls")) return a.proto == "hls";
+            if (!is_live && (a.ext == "mp4") != (b.ext == "mp4")) return a.ext == "mp4";
+            if (a.height != b.height) return a.height > b.height;
+            return a.bitrate > b.bitrate;
+        });
+
+        auto add_caption = [&](const std::string& key, const Json& d) {
+            std::string path = d["path"].str(d["url"].str());
+            if (path.empty()) return;
+            std::string full;
+            if (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0) full = path;
+            else if (path.rfind("//", 0) == 0) full = "https:" + path;
+            else full = std::string(kBase) + (path[0] == '/' ? "" : "/") + path;
+            std::string code = strutil::trim(key.empty() ? d["lang"].str(d["code"].str("en")) : key);
+            if (code.empty()) code = "en";
+            std::string name = strutil::trim(d["language"].str(d["name"].str(d["label"].str(code))));
+            if (name.empty()) name = code;
+            SubtitleTrack st;
+            st.lang = code;
+            st.name = name;
+            st.url = full;
+            st.ext = strutil::to_lower(full).find(".srt") != std::string::npos ? "srt" : "vtt";
+            st.is_auto = strutil::to_lower(name).find("auto") != std::string::npos;
+            info.subtitles.push_back(std::move(st));
+        };
+        const Json& cc = obj["cc"];
+        if (cc.is_obj()) {
+            for (const auto& kv : cc.o) if (kv.second.is_obj()) add_caption(kv.first, kv.second);
+        } else if (cc.is_arr()) {
+            for (const auto& e : cc.a) if (e.is_obj()) add_caption("", e);
+        }
+
+        if (info.formats.empty()) throw std::runtime_error("No playable media streams found for Rumble video " + vid);
+        return info;
+    }
+};
 
 // MARK: - Generic HTML5 / OpenGraph / JSON-LD / HLS / MP4 Extractor
 
@@ -254,6 +622,11 @@ struct GenericExtractor {
         }
 
         std::string html = resp.text();
+        // Embedded Rumble iframe: use the Rumble extractor so formats and live state are real.
+        if (std::string rid = strutil::find_rumble_embed(html); !rid.empty()) {
+            std::string embed_url = "https://rumble.com/embed/" + rid;
+            return RumbleExtractor::extract(ParsedURL::parse(embed_url), embed_url, client);
+        }
         MediaInfo info;
         info.id = std::to_string(std::hash<std::string>{}(resp.final_url) & 0x7fffffff);
         info.title = strutil::page_title(html);
@@ -954,10 +1327,13 @@ public:
         }
 
         // All remaining named sites route through specialized headers + GenericExtractor
+        if (strutil::host_matches(u, {"rumble.com"})) {
+            return RumbleExtractor::extract(u, in, client);
+        }
         std::string site_label;
         const std::pair<const char*, const char*> domain_map[] = {
             {"tiktok.com","TikTok"}, {"instagram.com","Instagram"}, {"facebook.com","Facebook"}, {"fb.watch","Facebook"},
-            {"threads.net","Threads"}, {"threads.com","Threads"}, {"mixcloud.com","Mixcloud"}, {"rumble.com","Rumble"},
+            {"threads.net","Threads"}, {"threads.com","Threads"}, {"mixcloud.com","Mixcloud"},
             {"odysee.com","Odysee"}, {"imgur.com","Imgur"}, {"tumblr.com","Tumblr"}, {"pinterest.com","Pinterest"},
             {"loom.com","Loom"}, {"ted.com","TED"}, {"vk.com","VK"}, {"vkvideo.ru","VK"}, {"douyin.com","Douyin"},
             {"kuaishou.com","Kuaishou"}, {"weibo.com","Weibo"}, {"xiaohongshu.com","Xiaohongshu"}, {"xhslink.com","Xiaohongshu"},

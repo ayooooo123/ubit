@@ -333,6 +333,162 @@ struct RumbleExtractor {
         return r;
     }
 
+    /// Channel and search pages list videos in `<script type="application/json">{"items":[...]}`
+    /// on channel tabs, and as `video-item` articles on search results.
+    static std::string json_object_at(const std::string& s, size_t start) {
+        int depth = 0;
+        bool instr = false, esc = false;
+        for (size_t i = start; i < s.size(); ++i) {
+            char c = s[i];
+            if (instr) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') instr = false;
+            } else if (c == '"') instr = true;
+            else if (c == '{') ++depth;
+            else if (c == '}') {
+                if (--depth == 0) return s.substr(start, i - start + 1);
+            }
+        }
+        return "";
+    }
+
+    /// `/v7hx052-some-slug.html` -> `v7hx052`
+    static std::string video_id_from_link(const std::string& link) {
+        size_t p = link.find("/v");
+        if (p == std::string::npos) return "";
+        size_t e = p + 1;
+        while (e < link.size() && std::isalnum((unsigned char)link[e])) ++e;
+        std::string cand = link.substr(p + 1, e - (p + 1));
+        return valid_vid(cand) ? cand : "";
+    }
+
+    static void push_entry(MediaInfo& info, const std::string& vid, const std::string& title,
+                           const std::string& url, double duration, const std::string& thumb,
+                           const std::string& author) {
+        if (!valid_vid(vid)) return;
+        for (const auto& e : info.entries) if (e.id == vid) return;
+        PlaylistEntry en;
+        en.id = vid;
+        en.title = title.empty() ? vid : strutil::trim(strutil::decode_html(title));
+        en.url = url;
+        en.duration = duration > 0 ? duration : 0.0;
+        en.thumbnail = thumb;
+        en.author = author;
+        info.entries.push_back(en);
+    }
+
+    static double clock_seconds(const std::string& v) {
+        double total = 0;
+        size_t start = 0;
+        while (start <= v.size()) {
+            size_t sep = v.find(':', start);
+            std::string part = v.substr(start, sep == std::string::npos ? std::string::npos : sep - start);
+            if (!part.empty() && part.size() <= 6) {
+                total = total * 60 + std::atof(part.c_str());
+            }
+            if (sep == std::string::npos) break;
+            start = sep + 1;
+        }
+        return total;
+    }
+
+    static MediaInfo listing(const ParsedURL& u, const std::string& in, const HTTPClient& client,
+                             bool is_search) {
+        const std::map<std::string, std::string> nav_headers{
+            {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+            {"Accept-Language", "en-US,en;q=0.9"},
+            {"Sec-Fetch-Mode", "navigate"},
+            {"Sec-Fetch-Dest", "document"},
+            {"Sec-Fetch-Site", "none"},
+            {"Upgrade-Insecure-Requests", "1"},
+        };
+        auto r = fetch_cleared(client, in, nav_headers);
+        const std::string html = r.text();
+
+        MediaInfo info;
+        info.site = "Rumble";
+        info.webpage_url = r.final_url.empty() ? in : r.final_url;
+        std::string handle;
+        if (!is_search) {
+            std::string path = u.path;
+            if (path.rfind("/c/", 0) == 0 || path.rfind("/user/", 0) == 0) {
+                size_t start = path.find('/', 1) + 1;
+                size_t end = path.find('/', start);
+                handle = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            }
+        }
+        info.id = is_search ? "search" : (handle.empty() ? "channel" : handle);
+        info.title = is_search ? "Rumble search" : (handle.empty() ? "Rumble channel" : handle);
+
+        // Channel tabs embed the listing as JSON.
+        size_t tag = 0;
+        while (info.entries.size() < 100) {
+            tag = html.find("application/json", tag);
+            if (tag == std::string::npos) break;
+            size_t open = html.find('{', tag);
+            if (open == std::string::npos) break;
+            std::string blob = json_object_at(html, open);
+            tag = open + 1;
+            if (blob.empty()) continue;
+            Json j;
+            try { j = Json::parse(blob); } catch (...) { continue; }
+            const Json& items = j["items"];
+            if (!items.is_arr()) continue;
+            for (const auto& item : items.a) {
+                if (item["object_type"].str() != "video") continue;
+                std::string vid = item["permalink_id"].str();
+                if (vid.empty()) vid = video_id_from_link(item["url"].str());
+                std::string by = item["by"]["name"].str();
+                if (!by.empty() && handle.empty()) info.title = by;
+                push_entry(info, vid, item["title"].str(), item["url"].str(), item["duration"].dbl(),
+                           item["thumb"].str(), by);
+            }
+        }
+
+        // Search results are server-rendered articles.
+        size_t at = 0;
+        while (info.entries.size() < 100) {
+            at = html.find("class=\"video-item--a\"", at);
+            if (at == std::string::npos) break;
+            size_t window_end = std::min(html.size(), at + 6000);
+            size_t href = html.find("href=\"", at);
+            if (href == std::string::npos || href > window_end) { ++at; continue; }
+            size_t hs = href + 6, he = html.find('"', hs);
+            std::string link = he == std::string::npos ? "" : html.substr(hs, he - hs);
+            if (auto qm = link.find('?'); qm != std::string::npos) link.resize(qm);
+            std::string vid = video_id_from_link(link);
+            if (!link.empty() && link.rfind("/", 0) == 0) link = "https://rumble.com" + link;
+            std::string title, thumb, clock;
+            size_t tp = html.find("video-item--title>", at);
+            if (tp != std::string::npos && tp < window_end) {
+                size_t ts = tp + 19, te = html.find('<', ts);
+                if (te != std::string::npos) title = html.substr(ts, te - ts);
+            }
+            size_t dp = html.find("data-value=\"", at);
+            if (dp != std::string::npos && dp < window_end) {
+                size_t ds = dp + 12, de = html.find('"', ds);
+                if (de != std::string::npos) clock = html.substr(ds, de - ds);
+            }
+            size_t ip = html.find("video-item--img", at);
+            if (ip != std::string::npos && ip < window_end) {
+                size_t sp = html.find("src=\"", ip);
+                if (sp != std::string::npos && sp < window_end) {
+                    size_t ss = sp + 5, se = html.find('"', ss);
+                    if (se != std::string::npos) thumb = html.substr(ss, se - ss);
+                }
+            }
+            push_entry(info, vid, title, link, clock_seconds(clock), thumb, "");
+            at += 16;
+        }
+
+        if (info.entries.empty()) {
+            throw std::runtime_error(is_search ? "Rumble search returned no videos for this query."
+                                              : "This Rumble channel page listed no videos.");
+        }
+        return info;
+    }
+
     static bool valid_vid(const std::string& s) {
         if (s.size() < 2 || s[0] != 'v') return false;
         for (size_t i = 1; i < s.size(); ++i) {
@@ -361,6 +517,10 @@ struct RumbleExtractor {
         std::string vid = id_from_path(u.path);
         std::string webpage = in;
         if (vid.empty()) {
+            std::string low = strutil::to_lower(u.path);
+            bool is_search = low.find("/search") != std::string::npos;
+            bool is_channel = low.rfind("/c/", 0) == 0 || low.rfind("/user/", 0) == 0;
+            if (is_search || is_channel) return listing(u, in, client, is_search);
             const std::map<std::string, std::string> nav_headers{
                 {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
                 {"Accept-Language", "en-US,en;q=0.9"},

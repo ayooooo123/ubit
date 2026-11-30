@@ -263,8 +263,122 @@ public struct RumbleExtractor: SiteExtractor {
         )
     }
 
+    /// Channel tabs carry the listing as `<script type="application/json">{"items":[...]}`;
+    /// search results are `video-item` articles.
+    private static func balancedJSON(in text: String, from start: String.Index) -> String? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = start
+        while i < text.endIndex {
+            let c = text[i]
+            if inString {
+                if escaped { escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == "\"" { inString = false }
+            } else if c == "\"" { inString = true }
+            else if c == "{" { depth += 1 }
+            else if c == "}" {
+                depth -= 1
+                if depth == 0 { return String(text[start...i]) }
+            }
+            i = text.index(after: i)
+        }
+        return nil
+    }
+
+    private static func clockSeconds(_ text: String) -> Double {
+        var total = 0.0
+        for part in text.split(separator: ":") {
+            guard let n = Double(part) else { return 0 }
+            total = total * 60 + n
+        }
+        return total
+    }
+
+    private static func listing(url: URL, client: HTTPClient, isSearch: Bool) async throws -> MediaInfo {
+        let data: Data
+        let resp: HTTPURLResponse
+        do {
+            (data, resp) = try await client.fetchDataWithCookieBootstrap(
+                url: url.absoluteString,
+                bootstrapURL: bootstrapURL
+            )
+        } catch HTTPError.status(403, _) {
+            throw cloudflareError()
+        }
+        if isCloudflareChallenge(data) { throw cloudflareError() }
+        let html = String(decoding: data, as: UTF8.self)
+        let finalURL = resp.url?.absoluteString ?? url.absoluteString
+
+        var info = MediaInfo(id: "channel", title: "Rumble channel", site: "Rumble", webpageURL: finalURL)
+        var entries: [PlaylistEntry] = []
+        var seen = Set<String>()
+
+        func add(_ vid: String, _ title: String, _ link: String, _ duration: Double, _ thumb: String?, _ author: String?) {
+            guard ExtractorUtils.firstMatch("^(v[a-z0-9]{2,})$", in: vid) != nil else { return }
+            guard seen.insert(vid).inserted else { return }
+            entries.append(PlaylistEntry(id: vid, title: SponsorAndSubtitles.decodeHTMLEntities(title), url: link, duration: duration > 0 ? duration : nil, thumbnail: thumb, author: author))
+        }
+
+        var searchFrom = html.startIndex
+        while let tag = html.range(of: "application/json", range: searchFrom..<html.endIndex),
+              let open = html[tag.upperBound...].firstIndex(of: "{") {
+            searchFrom = html.index(after: open)
+            guard let blob = balancedJSON(in: html, from: open),
+                  let obj = try? JSONSerialization.jsonObject(with: Data(blob.utf8)) as? [String: Any],
+                  let items = obj["items"] as? [[String: Any]] else { continue }
+            for item in items where (item["object_type"] as? String) == "video" {
+                let link = item["url"] as? String ?? ""
+                let vid = item["permalink_id"] as? String ?? ExtractorUtils.firstMatch("/(v[a-z0-9]+)-", in: link, options: [.caseInsensitive]) ?? ""
+                let author = ((item["by"] as? [String: Any])?["name"] as? String)
+                if !isSearch, let a = author, info.title == "Rumble channel" { info.title = a; info.author = a }
+                add(vid, item["title"] as? String ?? "", link, (item["duration"] as? NSNumber)?.doubleValue ?? 0,
+                    item["thumb"] as? String, author)
+            }
+        }
+
+        if entries.isEmpty {
+            var at = html.startIndex
+            while let mark = html.range(of: "class=\"video-item--a\"", range: at..<html.endIndex) {
+                at = mark.upperBound
+                let window = String(html[at...].prefix(6000))
+                guard let href = ExtractorUtils.firstMatch("href=\"([^\"]+)\"", in: window),
+                      let vid = ExtractorUtils.firstMatch("/(v[a-z0-9]+)-", in: href, options: [.caseInsensitive]) else { continue }
+                var link = href
+                if let q = link.firstIndex(of: "?") { link = String(link[..<q]) }
+                if link.hasPrefix("/") { link = "https://rumble.com" + link }
+                let title = ExtractorUtils.firstMatch("video-item--title>([^<]+)<", in: window) ?? vid
+                let clock = ExtractorUtils.firstMatch("data-value=\"([0-9:]+)\"", in: window) ?? ""
+                let thumb = ExtractorUtils.firstMatch("video-item--img[^>]*src=\"([^\"]+)\"", in: window, options: [.dotMatchesLineSeparators])
+                add(vid, title, link, clockSeconds(clock), thumb, nil)
+            }
+        }
+
+        guard !entries.isEmpty else {
+            throw ExtractorError.notFound(isSearch ? "Rumble search returned no videos for this query." : "This Rumble channel page listed no videos.")
+        }
+        if isSearch {
+            info.id = "search"
+            info.title = "Rumble search"
+        } else {
+            info.id = url.pathComponents.count > 2 ? url.pathComponents[2] : "channel"
+            if info.title == "Rumble channel" { info.title = info.id }
+        }
+        info.entries = entries
+        return info
+    }
+
     public func extract(url: URL, client: HTTPClient) async throws -> MediaInfo {
         let embedPathID = ExtractorUtils.firstMatch("^/embed/(v[a-z0-9]+)(?:/|$)", in: url.path, options: [.caseInsensitive])
+        if embedPathID == nil {
+            let path = url.path.lowercased()
+            let isSearch = path.contains("/search")
+            let isChannel = path.hasPrefix("/c/") || path.hasPrefix("/user/")
+            if isSearch || isChannel {
+                return try await Self.listing(url: url, client: client, isSearch: isSearch)
+            }
+        }
         let vid: String
         var webpageURL = url.absoluteString
 

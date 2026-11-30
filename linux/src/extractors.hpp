@@ -462,7 +462,7 @@ struct RumbleExtractor {
             std::string title, thumb, clock;
             size_t tp = html.find("video-item--title>", at);
             if (tp != std::string::npos && tp < window_end) {
-                size_t ts = tp + 19, te = html.find('<', ts);
+                size_t ts = tp + 18, te = html.find('<', ts);
                 if (te != std::string::npos) title = html.substr(ts, te - ts);
             }
             size_t dp = html.find("data-value=\"", at);

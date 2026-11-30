@@ -247,32 +247,408 @@ public struct RumbleExtractor: SiteExtractor {
     public init() {}
     public func matches(url: URL) -> Bool { ExtractorUtils.hostMatches(url, domains: ["rumble.com"]) }
 
-    public func extract(url: URL, client: HTTPClient) async throws -> MediaInfo {
-        let (html, finalURL) = try await client.fetchText(url: url.absoluteString)
-        let embedID = ExtractorUtils.firstMatch("/embed/(v[a-z0-9]+)", in: html)
-            ?? ExtractorUtils.firstMatch("\"video\"\\s*:\\s*\"(v[a-z0-9]+)\"", in: html)
-        guard let vid = embedID else { return try await GenericExtractor.extract(url: finalURL, client: client) }
+    private static let bootstrapURL = "https://rumble.com/"
 
-        guard let obj = try await client.fetchJSON(url: "https://rumble.com/embedJS/u3/?request=video&ver=2&v=\(vid)") as? [String: Any] else {
-            throw ExtractorError.notFound("Rumble embed API failed.")
+    private static func isCloudflareChallenge(_ data: Data) -> Bool {
+        guard data.count < 200_000 else { return false }
+        let head = String(decoding: data.prefix(4096), as: UTF8.self)
+        if head.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") { return false }
+        let lower = head.lowercased()
+        return lower.contains("just a moment") || lower.contains("cf-chl")
+    }
+
+    private static func cloudflareError() -> ExtractorError {
+        ExtractorError.unsupported(
+            "Rumble blocked this request with a Cloudflare challenge. Open Rumble in uBit's built-in Browser (⌘B) to export cookies automatically, or pass --cookies <file|firefox>."
+        )
+    }
+
+    private static func clockSeconds(_ text: String) -> Double {
+        var total = 0.0
+        for part in text.split(separator: ":") {
+            guard let n = Double(part) else { return 0 }
+            total = total * 60 + n
         }
+        return total
+    }
+
+    private static func listing(url: URL, client: HTTPClient, isSearch: Bool) async throws -> MediaInfo {
+        let data: Data
+        let resp: HTTPURLResponse
+        do {
+            (data, resp) = try await client.fetchDataWithCookieBootstrap(
+                url: url.absoluteString,
+                bootstrapURL: bootstrapURL
+            )
+        } catch HTTPError.status(403, _) {
+            throw cloudflareError()
+        }
+        if isCloudflareChallenge(data) { throw cloudflareError() }
+        let html = String(decoding: data, as: UTF8.self)
+        let finalURL = resp.url?.absoluteString ?? url.absoluteString
+
+        var info = MediaInfo(id: "channel", title: "Rumble channel", site: "Rumble", webpageURL: finalURL)
+        var entries: [PlaylistEntry] = []
+        var seen = Set<String>()
+
+        func add(_ vid: String, _ title: String, _ link: String, _ duration: Double, _ thumb: String?, _ author: String?, _ uploadDate: String? = nil) {
+            guard ExtractorUtils.firstMatch("^(v[a-z0-9]{2,})$", in: vid) != nil else { return }
+            guard seen.insert(vid).inserted else { return }
+            entries.append(PlaylistEntry(id: vid, title: SponsorAndSubtitles.decodeHTMLEntities(title), url: link, duration: duration > 0 ? duration : nil, thumbnail: thumb, author: author, uploadDate: uploadDate))
+        }
+
+        let jsonTag = "<script type=\"application/json\">"
+        var searchFrom = html.startIndex
+        while let tag = html.range(of: jsonTag, range: searchFrom..<html.endIndex) {
+            searchFrom = tag.upperBound
+            guard let obj = ExtractorUtils.extractJSONAfter(jsonTag, in: String(html[tag.lowerBound...])) as? [String: Any],
+                  let items = obj["items"] as? [[String: Any]] else { continue }
+            for item in items where (item["object_type"] as? String) == "video" {
+                let link = item["url"] as? String ?? ""
+                let vid = item["permalink_id"] as? String ?? ExtractorUtils.firstMatch("/(v[a-z0-9]+)-", in: link, options: [.caseInsensitive]) ?? ""
+                let author = ((item["by"] as? [String: Any])?["name"] as? String)
+                if !isSearch, let a = author, info.title == "Rumble channel" { info.title = a; info.author = a }
+                add(vid, item["title"] as? String ?? "", link, (item["duration"] as? NSNumber)?.doubleValue ?? 0,
+                    item["thumb"] as? String, author, item["upload_date"] as? String)
+            }
+        }
+
+        if entries.isEmpty {
+            var at = html.startIndex
+            while let mark = html.range(of: "class=\"video-item--a\"", range: at..<html.endIndex) {
+                at = mark.upperBound
+                let window = String(html[at...].prefix(6000))
+                guard let href = ExtractorUtils.firstMatch("href=\"([^\"]+)\"", in: window),
+                      let vid = ExtractorUtils.firstMatch("/(v[a-z0-9]+)-", in: href, options: [.caseInsensitive]) else { continue }
+                var link = href
+                if let q = link.firstIndex(of: "?") { link = String(link[..<q]) }
+                if link.hasPrefix("/") { link = "https://rumble.com" + link }
+                let title = ExtractorUtils.firstMatch("video-item--title>([^<]+)<", in: window) ?? vid
+                let clock = ExtractorUtils.firstMatch("data-value=\"([0-9:]+)\"", in: window) ?? ""
+                let thumb = ExtractorUtils.firstMatch("video-item--img[^>]*src=\"([^\"]+)\"", in: window, options: [.dotMatchesLineSeparators])
+                let author = ExtractorUtils.firstMatch("video-item--by-a[^>]*>\\s*<div class=ellipsis-1>([^<]+)<", in: window, options: [.dotMatchesLineSeparators])
+                add(vid, title, link, clockSeconds(clock), thumb, author)
+            }
+        }
+
+        guard !entries.isEmpty else {
+            throw ExtractorError.notFound(isSearch ? "Rumble search returned no videos for this query." : "This Rumble channel page listed no videos.")
+        }
+        if isSearch {
+            info.id = "search"
+            info.title = "Rumble search"
+        } else {
+            info.id = url.pathComponents.count > 2 ? url.pathComponents[2] : "channel"
+            if info.title == "Rumble channel" { info.title = info.id }
+        }
+        info.entries = entries
+        return info
+    }
+
+    public func extract(url: URL, client: HTTPClient) async throws -> MediaInfo {
+        let embedPathID = ExtractorUtils.firstMatch("^/embed/(v[a-z0-9]+)(?:/|$)", in: url.path, options: [.caseInsensitive])
+        if embedPathID == nil {
+            let path = url.path.lowercased()
+            let isSearch = path.contains("/search")
+            let isChannel = path.hasPrefix("/c/") || path.hasPrefix("/user/")
+            if isSearch || isChannel {
+                return try await Self.listing(url: url, client: client, isSearch: isSearch)
+            }
+        }
+        let vid: String
+        var webpageURL = url.absoluteString
+
+        if let pathID = embedPathID {
+            vid = pathID
+        } else {
+            let htmlData: Data
+            let resp: HTTPURLResponse
+            do {
+                (htmlData, resp) = try await client.fetchDataWithCookieBootstrap(
+                    url: url.absoluteString,
+                    bootstrapURL: Self.bootstrapURL
+                )
+            } catch HTTPError.status(403, _) {
+                throw Self.cloudflareError()
+            }
+            if Self.isCloudflareChallenge(htmlData) {
+                throw Self.cloudflareError()
+            }
+            if let finalU = resp.url {
+                webpageURL = finalU.absoluteString
+            }
+            let html = String(data: htmlData, encoding: .utf8) ?? String(decoding: htmlData, as: UTF8.self)
+            let pageID = ExtractorUtils.firstMatch("\"video\"\\s*:\\s*\"(v[a-z0-9]+)\"", in: html, options: [.caseInsensitive])
+                ?? ExtractorUtils.firstMatch("\"embedUrl\"\\s*:\\s*\"https?:\\\\?/\\\\?/[^\"']*rumble\\.com\\\\?/embed\\\\?/(v[a-z0-9]+)", in: html, options: [.caseInsensitive])
+            guard let extractedID = pageID else {
+                throw ExtractorError.notFound("Could not find a Rumble video ID on this page.")
+            }
+            vid = extractedID
+        }
+
+        let apiHeaders = ["Referer": webpageURL]
+        var payload: [String: Any]?
+        var lastError: Error?
+        for endpoint in ["u3", "u2", "u1"] {
+            let apiURL = "https://rumble.com/embedJS/\(endpoint)/?request=video&ver=2&v=\(vid)"
+            var challenge = false
+            do {
+                let (data, _) = try await client.fetchDataWithCookieBootstrap(
+                    url: apiURL,
+                    bootstrapURL: Self.bootstrapURL,
+                    headers: apiHeaders
+                )
+                if Self.isCloudflareChallenge(data) {
+                    challenge = true
+                } else if let dict = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any],
+                   dict["u"] != nil || dict["ua"] != nil || dict["title"] != nil {
+                    payload = dict
+                    break
+                }
+            } catch HTTPError.status(403, _) {
+                throw Self.cloudflareError()
+            } catch {
+                lastError = error
+            }
+            if challenge {
+                throw Self.cloudflareError()
+            }
+        }
+        guard let obj = payload else {
+            if let lastError { throw lastError }
+            throw ExtractorError.notFound("Rumble embed API returned no video data for \(vid).")
+        }
+
+        let liveFlag = (obj["live"] as? NSNumber)?.intValue ?? 0
+        let isLive = liveFlag != 0
+        let topFPS = (obj["fps"] as? NSNumber)?.doubleValue
+
         var formats: [MediaFormat] = []
+        var seenURLs = Set<String>()
+        var seenPlaylists = Set<String>()
+        var usedIDs = Set<String>()
+
+        func uniqueID(_ base: String) -> String {
+            if usedIDs.insert(base).inserted { return base }
+            var suffix = 2
+            while !usedIDs.insert("\(base)-\(suffix)").inserted {
+                suffix += 1
+            }
+            return "\(base)-\(suffix)"
+        }
+
+        func appendStream(kind: String, resKey: String?, item: [String: Any]) async {
+            guard let rawURL = item["url"] as? String, !rawURL.isEmpty else { return }
+            let surl = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
+            let lowerKind = kind.lowercased()
+            let urlExt = URL(string: surl)?.pathExtension.lowercased() ?? ""
+            if lowerKind == "tar" || urlExt == "tar" { return }
+
+            let meta = item["meta"] as? [String: Any]
+            let metaW = (meta?["w"] as? NSNumber)?.intValue
+            let metaH = (meta?["h"] as? NSNumber)?.intValue
+            let keyH = resKey.flatMap(Int.init)
+            let width = (metaW ?? 0) > 0 ? metaW : nil
+            let height = (metaH ?? 0) > 0 ? metaH : ((keyH ?? 0) > 0 ? keyH : nil)
+            let rawBitrate = (meta?["bitrate"] as? NSNumber)?.int64Value
+            let bitrate: Int64? = rawBitrate.flatMap { $0 > 0 ? ($0 < 100_000 ? $0 * 1000 : $0) : nil }
+            let rawSize = (meta?["size"] as? NSNumber)?.int64Value
+            let filesize: Int64? = rawSize.flatMap { $0 > 0 ? $0 : nil }
+            let itemLive = isLive || ((meta?["live"] as? Bool) == true)
+            let isHLS = lowerKind == "hls" || urlExt == "m3u8" || surl.lowercased().contains(".m3u8")
+
+            if isHLS {
+                guard seenPlaylists.insert(surl).inserted else { return }
+                if let hlsList = try? await HLSEngine.extractFormats(client: client, playlistURL: surl, headers: apiHeaders, idPrefix: "hls"),
+                   !hlsList.isEmpty {
+                    for var f in hlsList {
+                        guard seenURLs.insert(f.url).inserted else { continue }
+                        if itemLive { f.isLive = true }
+                        if f.width == nil, let width { f.width = width }
+                        if f.height == nil, let height { f.height = height }
+                        if (f.bitrate == nil || f.bitrate == 0), let bitrate { f.bitrate = bitrate }
+                        if f.fps == nil, let topFPS { f.fps = topFPS }
+                        f.id = uniqueID(f.id)
+                        formats.append(f)
+                    }
+                } else if seenURLs.insert(surl).inserted {
+                    let suffix = resKey ?? height.map { "\($0)p" } ?? "auto"
+                    formats.append(MediaFormat(
+                        id: uniqueID("hls-\(suffix)"),
+                        url: surl,
+                        ext: "mp4",
+                        proto: .hls,
+                        vcodec: "avc1",
+                        acodec: "mp4a",
+                        width: width,
+                        height: height,
+                        fps: topFPS,
+                        bitrate: bitrate,
+                        filesize: filesize,
+                        headers: apiHeaders,
+                        isLive: itemLive
+                    ))
+                }
+                return
+            }
+
+            guard seenURLs.insert(surl).inserted else { return }
+            let ext: String
+            let vcodec: String
+            let acodec: String
+            if lowerKind == "webm" || urlExt == "webm" {
+                ext = "webm"
+                vcodec = lowerKind.contains("av1") ? "av01" : "vp9"
+                acodec = "opus"
+            } else if lowerKind == "mp4" || urlExt == "mp4" {
+                ext = "mp4"
+                vcodec = lowerKind.contains("av1") ? "av01" : "avc1"
+                acodec = "mp4a"
+            } else if lowerKind == "audio" || ["m4a", "mp3", "opus", "ogg"].contains(urlExt) {
+                ext = urlExt.isEmpty ? "m4a" : urlExt
+                vcodec = "none"
+                acodec = (ext == "mp3") ? "mp3" : ((ext == "opus") ? "opus" : "mp4a")
+            } else {
+                ext = urlExt.isEmpty ? lowerKind : urlExt
+                vcodec = (ext == "webm") ? "vp9" : "avc1"
+                acodec = (ext == "webm") ? "opus" : "mp4a"
+            }
+
+            let baseID = resKey.map { "\(lowerKind)-\($0)" } ?? height.map { "\(lowerKind)-\($0)" } ?? lowerKind
+            formats.append(MediaFormat(
+                id: uniqueID(baseID),
+                url: surl,
+                ext: ext,
+                proto: .http,
+                vcodec: vcodec,
+                acodec: acodec,
+                width: width,
+                height: height,
+                fps: topFPS,
+                bitrate: bitrate,
+                filesize: filesize,
+                isLive: itemLive
+            ))
+        }
+
         if let ua = obj["ua"] as? [String: Any] {
-            for (kind, entriesAny) in ua {
-                if let kindDict = entriesAny as? [String: Any] {
-                    for (resKey, infoAny) in kindDict {
-                        guard let item = infoAny as? [String: Any], let surl = item["url"] as? String else { continue }
-                        let isHLS = kind == "hls" || surl.contains(".m3u8")
-                        if isHLS, let hls = try? await HLSEngine.extractFormats(client: client, playlistURL: surl) {
-                            formats.append(contentsOf: hls)
-                        } else {
-                            formats.append(MediaFormat(id: "\(kind)-\(resKey)", url: surl, ext: "mp4", proto: .http, vcodec: "avc1", acodec: "mp4a", height: Int(resKey)))
+            let orderedKinds = ua.keys.sorted { a, b in
+                func rank(_ k: String) -> Int {
+                    switch k.lowercased() {
+                    case "hls": return isLive ? 0 : 1
+                    case "mp4": return isLive ? 1 : 0
+                    case "webm": return 2
+                    default: return 3
+                    }
+                }
+                let ra = rank(a), rb = rank(b)
+                return ra != rb ? ra < rb : a < b
+            }
+            for kind in orderedKinds {
+                guard let kindDict = ua[kind] as? [String: Any] else { continue }
+                if kind.lowercased() == "hls" {
+                    let hlsCountBefore = formats.filter { $0.proto == .hls }.count
+                    if let autoItem = kindDict["auto"] as? [String: Any] {
+                        await appendStream(kind: kind, resKey: "auto", item: autoItem)
+                    }
+                    let addedFromAuto = formats.filter { $0.proto == .hls }.count - hlsCountBefore
+                    let nonAutoKeys = kindDict.keys.filter { $0 != "auto" }.sorted { (Int($0) ?? 0) > (Int($1) ?? 0) }
+                    if addedFromAuto < nonAutoKeys.count {
+                        for resKey in nonAutoKeys {
+                            if let item = kindDict[resKey] as? [String: Any] {
+                                await appendStream(kind: kind, resKey: resKey, item: item)
+                            }
+                        }
+                    }
+                } else {
+                    let sortedKeys = kindDict.keys.sorted { (Int($0) ?? 0) > (Int($1) ?? 0) }
+                    for resKey in sortedKeys {
+                        if let item = kindDict[resKey] as? [String: Any] {
+                            await appendStream(kind: kind, resKey: resKey, item: item)
                         }
                     }
                 }
             }
         }
-        return MediaInfo(id: vid, title: (obj["title"] as? String) ?? vid, site: "Rumble", webpageURL: finalURL.absoluteString, author: (obj["author"] as? [String: Any])?["name"] as? String, duration: obj["duration"] as? Double, thumbnail: obj["i"] as? String, formats: formats)
+
+        if let u = obj["u"] as? [String: Any] {
+            for kind in u.keys.sorted() {
+                if let item = u[kind] as? [String: Any] {
+                    await appendStream(kind: kind, resKey: nil, item: item)
+                }
+            }
+        }
+
+        formats.sort { lhs, rhs in
+            if isLive && (lhs.proto == .hls) != (rhs.proto == .hls) {
+                return lhs.proto == .hls
+            }
+            if !isLive && (lhs.ext == "mp4") != (rhs.ext == "mp4") {
+                return lhs.ext == "mp4"
+            }
+            let lh = lhs.height ?? 0, rh = rhs.height ?? 0
+            if lh != rh { return lh > rh }
+            return (lhs.bitrate ?? 0) > (rhs.bitrate ?? 0)
+        }
+
+        var subtitles: [SubtitleTrack] = []
+        func addCaption(lang: String?, dict: [String: Any]) {
+            guard let rawPath = (dict["path"] as? String) ?? (dict["url"] as? String), !rawPath.isEmpty else { return }
+            let fullURL: String
+            if rawPath.hasPrefix("http://") || rawPath.hasPrefix("https://") {
+                fullURL = rawPath
+            } else if rawPath.hasPrefix("//") {
+                fullURL = "https:" + rawPath
+            } else {
+                fullURL = URL(string: rawPath, relativeTo: URL(string: Self.bootstrapURL))?.absoluteURL.absoluteString ?? rawPath
+            }
+            let code = (lang ?? (dict["lang"] as? String) ?? (dict["code"] as? String) ?? "en").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = ((dict["language"] as? String) ?? (dict["name"] as? String) ?? (dict["label"] as? String) ?? code).trimmingCharacters(in: .whitespacesAndNewlines)
+            let ext = fullURL.lowercased().contains(".srt") ? "srt" : "vtt"
+            subtitles.append(SubtitleTrack(
+                lang: code.isEmpty ? "en" : code,
+                name: name.isEmpty ? (code.isEmpty ? "en" : code) : name,
+                url: fullURL,
+                ext: ext,
+                isAutoGenerated: name.lowercased().contains("auto")
+            ))
+        }
+        if let ccDict = obj["cc"] as? [String: Any] {
+            for key in ccDict.keys.sorted() {
+                if let item = ccDict[key] as? [String: Any] {
+                    addCaption(lang: key, dict: item)
+                }
+            }
+        } else if let ccArr = obj["cc"] as? [[String: Any]] {
+            for item in ccArr {
+                addCaption(lang: nil, dict: item)
+            }
+        }
+
+        guard !formats.isEmpty else {
+            throw ExtractorError.notFound("No playable media streams found for Rumble video \(vid).")
+        }
+
+        let rawTitle = (obj["title"] as? String) ?? vid
+        let title = SponsorAndSubtitles.decodeHTMLEntities(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        let author = (obj["author"] as? [String: Any])?["name"] as? String
+        let duration = isLive ? nil : (obj["duration"] as? NSNumber)?.doubleValue
+        let uploadDate = (obj["pubDate"] as? String).flatMap { $0.count >= 10 ? String($0.prefix(10)) : nil }
+        let thumb = obj["i"] as? String
+
+        return MediaInfo(
+            id: vid,
+            title: title.isEmpty ? vid : title,
+            site: "Rumble",
+            webpageURL: webpageURL,
+            author: author,
+            uploadDate: uploadDate,
+            duration: duration,
+            thumbnail: thumb,
+            isLive: isLive,
+            formats: formats,
+            subtitles: subtitles
+        )
     }
 }
 

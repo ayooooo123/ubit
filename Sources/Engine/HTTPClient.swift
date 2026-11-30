@@ -186,8 +186,10 @@ private actor WorkStealingQueue {
 
 public final class HTTPClient: @unchecked Sendable {
     public static let defaultBrowserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+    public static let cookieSessionHosts: [String] = ["rumble.com"]
 
     public let session: URLSession
+    public let cookieSession: URLSession
     public let cookies: CookieVault
     public let limiter: RateLimiter
     public let defaultHeaders: [String: String]
@@ -205,23 +207,16 @@ public final class HTTPClient: @unchecked Sendable {
         self.userAgent = (userAgent?.isEmpty == false) ? userAgent! : Self.defaultBrowserUA
         self.defaultHeaders = extraHeaders
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.httpShouldSetCookies = false
-        cfg.httpMaximumConnectionsPerHost = 32
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 86400
-        cfg.waitsForConnectivity = false
-
+        var proxyDict: [AnyHashable: Any]?
         if let p = proxy, !p.isEmpty, let purl = URL(string: p), let host = purl.host {
             let port = purl.port ?? (purl.scheme?.hasPrefix("socks") == true ? 1080 : 8080)
             if purl.scheme?.lowercased().hasPrefix("socks") == true {
-                cfg.connectionProxyDictionary = [
+                proxyDict = [
                     kCFStreamPropertySOCKSProxyHost as String: host,
                     kCFStreamPropertySOCKSProxyPort as String: port,
                 ]
             } else {
-                cfg.connectionProxyDictionary = [
+                proxyDict = [
                     "HTTPEnable": 1,
                     "HTTPProxy": host,
                     "HTTPPort": port,
@@ -231,7 +226,56 @@ public final class HTTPClient: @unchecked Sendable {
                 ]
             }
         }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.httpMaximumConnectionsPerHost = 32
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 86400
+        cfg.waitsForConnectivity = false
+        cfg.connectionProxyDictionary = proxyDict
         self.session = URLSession(configuration: cfg)
+
+        let cookieCfg = URLSessionConfiguration.default
+        cookieCfg.httpCookieAcceptPolicy = .always
+        cookieCfg.httpShouldSetCookies = true
+        cookieCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cookieCfg.urlCache = nil
+        cookieCfg.httpMaximumConnectionsPerHost = 32
+        cookieCfg.timeoutIntervalForRequest = 30
+        cookieCfg.timeoutIntervalForResource = 86400
+        cookieCfg.waitsForConnectivity = false
+        cookieCfg.connectionProxyDictionary = proxyDict
+        self.cookieSession = URLSession(configuration: cookieCfg)
+    }
+
+    public static func requiresCookieSession(url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return cookieSessionHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    public static func requiresCookieSession(url: String) -> Bool {
+        guard let u = URL(string: url) else { return false }
+        return requiresCookieSession(url: u)
+    }
+
+    private func mergedCookieHeader(for url: URL) -> String? {
+        guard let vaultHeader = cookies.cookieHeader(for: url) else { return nil }
+        var seen = Set<String>()
+        var pairs: [String] = []
+        for rawPair in vaultHeader.components(separatedBy: "; ") where !rawPair.isEmpty {
+            let name = rawPair.split(separator: "=", maxSplits: 1).first.map(String.init) ?? rawPair
+            if seen.insert(name).inserted {
+                pairs.append(rawPair)
+            }
+        }
+        if let stored = cookieSession.configuration.httpCookieStorage?.cookies(for: url) {
+            for c in stored where seen.insert(c.name).inserted {
+                pairs.append("\(c.name)=\(c.value)")
+            }
+        }
+        return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
     }
 
     public func makeRequest(
@@ -239,7 +283,8 @@ public final class HTTPClient: @unchecked Sendable {
         method: String = "GET",
         headers: [String: String]? = nil,
         body: Data? = nil,
-        includeCookies: Bool = true
+        includeCookies: Bool = true,
+        useCookieSession: Bool = false
     ) throws -> URLRequest {
         guard let u = URL(string: url) else { throw HTTPError.badURL(url) }
         var req = URLRequest(url: u)
@@ -252,9 +297,14 @@ public final class HTTPClient: @unchecked Sendable {
         if let headers {
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         }
-        if includeCookies, req.value(forHTTPHeaderField: "Cookie") == nil,
-           let cookieStr = cookies.cookieHeader(for: u) {
-            req.setValue(cookieStr, forHTTPHeaderField: "Cookie")
+        if includeCookies, req.value(forHTTPHeaderField: "Cookie") == nil {
+            if useCookieSession {
+                if let merged = mergedCookieHeader(for: u) {
+                    req.setValue(merged, forHTTPHeaderField: "Cookie")
+                }
+            } else if let cookieStr = cookies.cookieHeader(for: u) {
+                req.setValue(cookieStr, forHTTPHeaderField: "Cookie")
+            }
         }
         return req
     }
@@ -265,14 +315,24 @@ public final class HTTPClient: @unchecked Sendable {
         headers: [String: String]? = nil,
         body: Data? = nil,
         includeCookies: Bool = true,
-        retries: Int = 3
+        retries: Int = 3,
+        useCookieSession: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
+        let withCookies = useCookieSession || Self.requiresCookieSession(url: url)
+        let activeSession = withCookies ? cookieSession : session
         var lastErr: Error?
         for attempt in 0..<max(1, retries) {
             try Task.checkCancellation()
             do {
-                let req = try makeRequest(url: url, method: method, headers: headers, body: body, includeCookies: includeCookies)
-                let (data, resp) = try await session.data(for: req)
+                let req = try makeRequest(
+                    url: url,
+                    method: method,
+                    headers: headers,
+                    body: body,
+                    includeCookies: includeCookies,
+                    useCookieSession: withCookies
+                )
+                let (data, resp) = try await activeSession.data(for: req)
                 await limiter.consume(data.count)
                 guard let http = resp as? HTTPURLResponse else {
                     throw HTTPError.badURL(url)
@@ -302,12 +362,48 @@ public final class HTTPClient: @unchecked Sendable {
         throw lastErr ?? HTTPError.badURL(url)
     }
 
+    /// Fetches a URL with the cookie-enabled session. If the server returns HTTP 403
+    /// (such as a Cloudflare clearance check), performs a single GET of `bootstrapURL`
+    /// on the same cookie-enabled session and retries the target URL once.
+    public func fetchDataWithCookieBootstrap(
+        url: String,
+        bootstrapURL: String,
+        headers: [String: String]? = nil,
+        includeCookies: Bool = true
+    ) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await fetchData(
+                url: url,
+                headers: headers,
+                includeCookies: includeCookies,
+                useCookieSession: true
+            )
+        } catch HTTPError.status(403, _) {
+            if let bootReq = try? makeRequest(
+                url: bootstrapURL,
+                headers: headers,
+                includeCookies: includeCookies,
+                useCookieSession: true
+            ) {
+                _ = try? await cookieSession.data(for: bootReq)
+            }
+            return try await fetchData(
+                url: url,
+                headers: headers,
+                includeCookies: includeCookies,
+                retries: 1,
+                useCookieSession: true
+            )
+        }
+    }
+
     public func fetchText(
         url: String,
         headers: [String: String]? = nil,
-        includeCookies: Bool = true
+        includeCookies: Bool = true,
+        useCookieSession: Bool = false
     ) async throws -> (String, URL) {
-        let (data, resp) = try await fetchData(url: url, headers: headers, includeCookies: includeCookies)
+        let (data, resp) = try await fetchData(url: url, headers: headers, includeCookies: includeCookies, useCookieSession: useCookieSession)
         let str = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         return (str, resp.url ?? URL(string: url)!)
     }
@@ -317,9 +413,10 @@ public final class HTTPClient: @unchecked Sendable {
         method: String = "GET",
         headers: [String: String]? = nil,
         body: Data? = nil,
-        includeCookies: Bool = true
+        includeCookies: Bool = true,
+        useCookieSession: Bool = false
     ) async throws -> Any {
-        let (data, _) = try await fetchData(url: url, method: method, headers: headers, body: body, includeCookies: includeCookies)
+        let (data, _) = try await fetchData(url: url, method: method, headers: headers, body: body, includeCookies: includeCookies, useCookieSession: useCookieSession)
         return try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
     }
 

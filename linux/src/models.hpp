@@ -146,6 +146,7 @@ struct PlaylistEntry {
     double duration = 0.0;
     std::string thumbnail;
     std::string author;
+    std::string upload_date;
 
     Json to_json() const {
         Json j = Json::object();
@@ -153,6 +154,7 @@ struct PlaylistEntry {
         if (duration > 0) j["duration"] = duration;
         if (!thumbnail.empty()) j["thumbnail"] = thumbnail;
         if (!author.empty()) j["author"] = author;
+        if (!upload_date.empty()) j["uploadDate"] = upload_date;
         return j;
     }
 };

@@ -739,6 +739,7 @@ public:
             }
 
             if ((resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308) && !resp.header("location").empty()) {
+                if (max_redirects <= 0) { resp.final_url = cur_url; return resp; }
                 cur_url = u.resolve(resp.header("location"));
                 if (resp.status == 303) { cur_method = "GET"; cur_body.clear(); }
                 continue;

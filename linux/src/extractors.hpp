@@ -319,22 +319,13 @@ struct RumbleExtractor {
         return err;
     }
 
-    /// Tries without the imported vault first: a stale exported cookie sent on the first hop
-    /// breaks the 307 chain. Then once with it after a site-root GET.
+    /// One attempt from the live site. The jar wins over the vault, so an exported cookie
+    /// cannot pre-empt the fresh challenge cookie; a block raises `blocked()`.
     static HTTPResponse fetch_cleared(const HTTPClient& client, const std::string& url,
                                       const std::map<std::string, std::string>& hdrs = {}) {
-        auto is_block = [](const HTTPResponse& r) {
-            return r.status == 403 || (r.status >= 200 && r.status < 300 && is_challenge(r.text()));
-        };
         std::map<std::string, std::string> jar;
-        auto r = fetch_jar(client, url, hdrs, jar, false);
-        if (is_block(r)) {
-            std::map<std::string, std::string> bjar;
-            (void)fetch_jar(client, kBase, {}, bjar, false);
-            jar.clear();
-            r = fetch_jar(client, url, hdrs, jar);
-        }
-        if (is_block(r)) throw blocked();
+        auto r = fetch_jar(client, url, hdrs, jar);
+        if (r.status == 403 || (r.status >= 200 && r.status < 300 && is_challenge(r.text()))) throw blocked();
         if (r.status < 200 || r.status >= 300) {
             throw std::runtime_error(r.status < 0 ? "No response from " + ParsedURL::parse(url).host
                                                   : "HTTP " + std::to_string(r.status) + " fetching " + url);

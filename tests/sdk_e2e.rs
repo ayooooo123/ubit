@@ -606,3 +606,50 @@ async fn webm_mkv_remux_and_opus_flac_passthrough_without_ffmpeg() {
     server.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+#[ignore = "hits live rumble.com"]
+async fn rumble_channel_search_live() {
+    let client = Client::new();
+    let info = client
+        .info_json(
+            "https://rumble.com/search/channel?q=nick%20fuentes",
+            InfoOptions::default(),
+        )
+        .await
+        .expect("rumble channel search");
+    let entries = info["entries"].as_array().expect("entries array");
+    assert!(!entries.is_empty(), "expected channels in entries: {info}");
+    for e in entries.iter().take(5) {
+        println!(
+            "ENTRY: id={} title={} url={} verified={} subs={} thumb={}",
+            e["id"].as_str().unwrap_or(""),
+            e["title"].as_str().unwrap_or(""),
+            e["url"].as_str().unwrap_or(""),
+            e["verified"].as_bool().unwrap_or(false),
+            e["subscriberText"].as_str().unwrap_or(""),
+            e["thumbnail"].as_str().unwrap_or(""),
+        );
+    }
+    let first = &entries[0];
+    assert_eq!(first["id"].as_str(), Some("c/nickjfuentes"));
+    assert_eq!(
+        first["url"].as_str(),
+        Some("https://rumble.com/c/nickjfuentes")
+    );
+    assert_eq!(first["verified"].as_bool(), Some(true));
+    assert!(
+        first["subscriberText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("follower"),
+        "expected follower text in {first}"
+    );
+    assert!(
+        first["thumbnail"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("https://"),
+        "expected avatar url in {first}"
+    );
+}

@@ -299,9 +299,12 @@ public enum GenericExtractor {
         let author = ExtractorUtils.metaContent("author", in: html) ?? ExtractorUtils.metaContent("og:site_name", in: html)
         let headers = ["Referer": finalURL.absoluteString]
 
-        // Check embedded YouTube / Vimeo iframes first
+        // Check embedded YouTube / Rumble iframes first
         if let ytEmbed = ExtractorUtils.firstMatch("(?:youtube\\.com/embed/|youtube-nocookie\\.com/embed/)([A-Za-z0-9_-]{11})", in: html) {
             return try await YouTubeExtractor().extract(url: URL(string: "https://www.youtube.com/watch?v=\(ytEmbed)")!, client: client)
+        }
+        if let rumbleEmbed = ExtractorUtils.firstMatch("rumble\\.com/embed/(v[a-z0-9]+)", in: html, options: [.caseInsensitive]) {
+            return try await RumbleExtractor().extract(url: URL(string: "https://rumble.com/embed/\(rumbleEmbed)")!, client: client)
         }
 
         var formats: [MediaFormat] = []

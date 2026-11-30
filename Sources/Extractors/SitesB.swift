@@ -297,10 +297,11 @@ public struct RumbleExtractor: SiteExtractor {
             entries.append(PlaylistEntry(id: vid, title: SponsorAndSubtitles.decodeHTMLEntities(title), url: link, duration: duration > 0 ? duration : nil, thumbnail: thumb, author: author, uploadDate: uploadDate))
         }
 
+        let jsonTag = "<script type=\"application/json\">"
         var searchFrom = html.startIndex
-        while let tag = html.range(of: "application/json", range: searchFrom..<html.endIndex) {
+        while let tag = html.range(of: jsonTag, range: searchFrom..<html.endIndex) {
             searchFrom = tag.upperBound
-            guard let obj = ExtractorUtils.extractJSONAfter("<script type=\"application/json\">", in: String(html[html.index(tag.lowerBound, offsetBy: -24)...])) as? [String: Any],
+            guard let obj = ExtractorUtils.extractJSONAfter(jsonTag, in: String(html[tag.lowerBound...])) as? [String: Any],
                   let items = obj["items"] as? [[String: Any]] else { continue }
             for item in items where (item["object_type"] as? String) == "video" {
                 let link = item["url"] as? String ?? ""

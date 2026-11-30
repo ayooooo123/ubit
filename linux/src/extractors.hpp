@@ -345,7 +345,7 @@ struct RumbleExtractor {
 
     static void push_entry(MediaInfo& info, const std::string& vid, const std::string& title,
                            const std::string& url, double duration, const std::string& thumb,
-                           const std::string& author) {
+                           const std::string& author, const std::string& uploadDate = {}) {
         if (!valid_vid(vid)) return;
         for (const auto& e : info.entries) if (e.id == vid) return;
         PlaylistEntry en;
@@ -355,6 +355,7 @@ struct RumbleExtractor {
         en.duration = duration > 0 ? duration : 0.0;
         en.thumbnail = thumb;
         en.author = author;
+        en.upload_date = uploadDate;
         info.entries.push_back(en);
     }
 
@@ -402,12 +403,13 @@ struct RumbleExtractor {
         info.title = is_search ? "Rumble search" : (handle.empty() ? "Rumble channel" : handle);
 
         // Channel tabs embed the listing as JSON.
+        static const std::string kJsonTag = "<script type=\"application/json\">";
         size_t tag = 0;
         while (info.entries.size() < 100) {
-            tag = html.find("application/json", tag);
+            tag = html.find(kJsonTag, tag);
             if (tag == std::string::npos) break;
-            Json j = strutil::json_after("<script type=\"application/json\">", html.substr(tag));
-            tag += 17;
+            Json j = strutil::json_after(kJsonTag, html.substr(tag));
+            tag += kJsonTag.size();
             if (!j.is_obj()) continue;
             const Json& items = j["items"];
             if (!items.is_arr()) continue;
@@ -418,7 +420,7 @@ struct RumbleExtractor {
                 std::string by = item["by"]["name"].str();
                 if (!by.empty() && handle.empty()) info.title = by;
                 push_entry(info, vid, item["title"].str(), item["url"].str(), item["duration"].dbl(),
-                           item["thumb"].str(), by);
+                           item["thumb"].str(), by, item["upload_date"].str());
             }
         }
 

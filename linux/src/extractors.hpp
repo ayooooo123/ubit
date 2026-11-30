@@ -260,9 +260,9 @@ struct RumbleExtractor {
         return std::runtime_error("Rumble blocked this request with a Cloudflare challenge. Export cookies from a browser tab on rumble.com and pass --cookies <file>.");
     }
 
-    /// Follows redirects by hand so `Set-Cookie` from each hop (Cloudflare sends RNSC on a 307)
-    /// is sent on the next request. The static vault is merged in unless `use_vault` is false:
-    /// cookies exported from another TLS client can fail Cloudflare's binding check.
+    /// Follows redirects by hand so `Set-Cookie` from each hop (Cloudflare answers a page
+    /// with 307 + RNSC) is sent on the next one. Cookies the server set in this session win
+    /// over the imported vault, so an exported one cannot pre-empt the fresh challenge cookie.
     static HTTPResponse fetch_jar(const HTTPClient& client, const std::string& start,
                                   const std::map<std::string, std::string>& hdrs,
                                   std::map<std::string, std::string>& jar, bool use_vault = true,
@@ -271,14 +271,33 @@ struct RumbleExtractor {
         for (int hop = 0; hop <= max_hops; ++hop) {
             ParsedURL u = ParsedURL::parse(cur);
             std::map<std::string, std::string> h = hdrs;
-            std::string cookie = use_vault ? client.cookies.header_for(u) : std::string();
+            std::string cookie;
             for (const auto& kv : jar) {
-                if (cookie.find(kv.first + "=") != std::string::npos) continue;
                 if (!cookie.empty()) cookie += "; ";
                 cookie += kv.first + "=" + kv.second;
             }
+            if (use_vault) {
+                std::string vault = client.cookies.header_for(u);
+                size_t at = 0;
+                while (at < vault.size()) {
+                    size_t sep = vault.find("; ", at);
+                    std::string pair = vault.substr(at, sep == std::string::npos ? std::string::npos : sep - at);
+                    std::string name = pair.substr(0, pair.find('='));
+                    if (!pair.empty() && jar.find(name) == jar.end()) {
+                        if (!cookie.empty()) cookie += "; ";
+                        cookie += pair;
+                    }
+                    if (sep == std::string::npos) break;
+                    at = sep + 2;
+                }
+            }
             if (!cookie.empty()) h["Cookie"] = cookie;
-            auto r = client.stream_request(cur, "GET", h, "", true, nullptr, 0);
+            // stream_request would otherwise add the vault itself.
+            auto r = client.stream_request(cur, "GET", h, "", false, nullptr, 0);
+            for (int attempt = 0; attempt < 2 && (r.status < 0 || r.status >= 500); ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(350 * (1 << attempt)));
+                r = client.stream_request(cur, "GET", h, "", false, nullptr, 0);
+            }
             std::string sc = r.header("set-cookie");
             if (!sc.empty() && r.status < 400) {
                 if (auto semi = sc.find(';'); semi != std::string::npos) sc.resize(semi);
@@ -300,8 +319,8 @@ struct RumbleExtractor {
         return err;
     }
 
-    /// Tries without the imported vault first (cookies from another TLS client fail the binding
-    /// check), then once with it after a site-root GET.
+    /// Tries without the imported vault first: a stale exported cookie sent on the first hop
+    /// breaks the 307 chain. Then once with it after a site-root GET.
     static HTTPResponse fetch_cleared(const HTTPClient& client, const std::string& url,
                                       const std::map<std::string, std::string>& hdrs = {}) {
         auto is_block = [](const HTTPResponse& r) {
@@ -315,7 +334,11 @@ struct RumbleExtractor {
             jar.clear();
             r = fetch_jar(client, url, hdrs, jar);
         }
-        if (r.status < 200 || r.status >= 300 || is_challenge(r.text())) throw blocked();
+        if (is_block(r)) throw blocked();
+        if (r.status < 200 || r.status >= 300) {
+            throw std::runtime_error(r.status < 0 ? "No response from " + ParsedURL::parse(url).host
+                                                  : "HTTP " + std::to_string(r.status) + " fetching " + url);
+        }
         return r;
     }
 

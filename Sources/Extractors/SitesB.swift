@@ -259,7 +259,7 @@ public struct RumbleExtractor: SiteExtractor {
 
     private static func cloudflareError() -> ExtractorError {
         ExtractorError.unsupported(
-            "Rumble blocked this request with HTTP 403 (Cloudflare challenge) even after retrying. Open Rumble in uBit's built-in Browser (⌘B) to export cookies automatically, or pass --cookies <file|firefox>."
+            "Rumble blocked this request with a Cloudflare challenge. Open Rumble in uBit's built-in Browser (⌘B) to export cookies automatically, or pass --cookies <file|firefox>."
         )
     }
 
@@ -301,6 +301,7 @@ public struct RumbleExtractor: SiteExtractor {
         var lastError: Error?
         for endpoint in ["u3", "u2", "u1"] {
             let apiURL = "https://rumble.com/embedJS/\(endpoint)/?request=video&ver=2&v=\(vid)"
+            var challenge = false
             do {
                 let (data, _) = try await client.fetchDataWithCookieBootstrap(
                     url: apiURL,
@@ -308,9 +309,8 @@ public struct RumbleExtractor: SiteExtractor {
                     headers: apiHeaders
                 )
                 if Self.isCloudflareChallenge(data) {
-                    throw Self.cloudflareError()
-                }
-                if let dict = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any],
+                    challenge = true
+                } else if let dict = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any],
                    dict["u"] != nil || dict["ua"] != nil || dict["title"] != nil {
                     payload = dict
                     break
@@ -319,6 +319,9 @@ public struct RumbleExtractor: SiteExtractor {
                 throw Self.cloudflareError()
             } catch {
                 lastError = error
+            }
+            if challenge {
+                throw Self.cloudflareError()
             }
         }
         guard let obj = payload else {

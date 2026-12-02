@@ -132,6 +132,11 @@ struct MediaFormat {
             ir["end"] = index_range.end;
             j["indexRange"] = std::move(ir);
         }
+        if (!headers.empty()) {
+            Json hdr = Json::object();
+            for (const auto& [k, v] : headers) hdr[k] = v;
+            j["headers"] = std::move(hdr);
+        }
         j["isLive"] = is_live;
         return j;
     }

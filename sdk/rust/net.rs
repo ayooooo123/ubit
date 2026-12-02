@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs}
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -13,8 +13,56 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use crate::ffi::ubit_net_vtable;
 
 const MAX_CONNECTIONS: usize = 64;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
+type DnsCache = Mutex<HashMap<(String, u16), (Instant, Vec<SocketAddr>)>>;
+
+static DNS_CACHE: LazyLock<DnsCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn sort_ipv4_first(addrs: &mut [SocketAddr]) {
+    addrs.sort_by_key(|a| a.is_ipv6());
+}
+
+fn resolve_with_cache<F>(
+    cache: &DnsCache,
+    host: &str,
+    port: u16,
+    ttl: Duration,
+    now: Instant,
+    resolver: F,
+) -> Option<Vec<SocketAddr>>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+{
+    let key = (host.to_ascii_lowercase(), port);
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_at, addrs)) = guard.get(&key) {
+            if now.saturating_duration_since(*cached_at) < ttl {
+                return Some(addrs.clone());
+            }
+        }
+    }
+
+    let mut addrs = resolver(host, port).ok()?;
+    if addrs.is_empty() {
+        return None;
+    }
+    sort_ipv4_first(&mut addrs);
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+        guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ttl);
+        if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+    }
+    guard.insert(key, (now, addrs.clone()));
+    Some(addrs)
+}
 
 const BLOCKED_V4: &[(u32, u32)] = &[
     (u32::from_be_bytes([0, 0, 0, 0]), 8),
@@ -156,6 +204,28 @@ impl NetSession {
         }
     }
 
+    fn resolve_allowed_addrs(&self, clean_host: &str, port_u16: u16) -> Option<Vec<SocketAddr>> {
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port_u16)]
+        } else {
+            resolve_with_cache(
+                &DNS_CACHE,
+                clean_host,
+                port_u16,
+                DNS_CACHE_TTL,
+                Instant::now(),
+                |host, port| (host, port).to_socket_addrs().map(|iter| iter.collect()),
+            )?
+        };
+
+        // Every resolved (or cached) record must pass the address policy so DNS with one private
+        // A/AAAA cannot steer there, even when served from the process-wide DNS cache.
+        if addrs.is_empty() || !addrs.iter().all(|a| (self.allow)(a.ip())) {
+            return None;
+        }
+        Some(addrs)
+    }
+
     fn open(&self, host_bytes: &[u8], port: i32, use_tls: bool) -> i32 {
         if self.aborted.load(Ordering::SeqCst) || !(1..=65535).contains(&port) {
             return -1;
@@ -181,19 +251,9 @@ impl NetSession {
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(raw_host);
         let port_u16 = port as u16;
-        let addrs: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port_u16)]
-        } else {
-            match (clean_host, port_u16).to_socket_addrs() {
-                Ok(iter) => iter.collect(),
-                Err(_) => return -1,
-            }
-        };
-
-        // Every resolved record must pass the address policy so DNS with one private A/AAAA cannot steer there.
-        if addrs.is_empty() || !addrs.iter().all(|a| (self.allow)(a.ip())) {
+        let Some(addrs) = self.resolve_allowed_addrs(clean_host, port_u16) else {
             return -1;
-        }
+        };
 
         let mut connected = None;
         for addr in &addrs {
@@ -391,5 +451,114 @@ mod tests {
             let ip: IpAddr = raw.parse().expect(raw);
             assert_eq!(is_public_address(ip), want, "ip {raw}");
         }
+    }
+
+    #[test]
+    fn ipv4_first_sort_orders_v4_before_v6_stably() {
+        let v6_a: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let v4_a: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2606:4700:4700::1001]:443".parse().unwrap();
+        let v4_b: SocketAddr = "1.0.0.1:443".parse().unwrap();
+        let mut addrs = vec![v6_a, v4_a, v6_b, v4_b];
+        sort_ipv4_first(&mut addrs);
+        assert_eq!(addrs, vec![v4_a, v4_b, v6_a, v6_b]);
+    }
+
+    #[test]
+    fn dns_cache_hits_within_ttl_and_expires() {
+        let cache: DnsCache = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let v4: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let v4_new: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let mut calls = 0usize;
+
+        let first = resolve_with_cache(&cache, "Example.COM", 443, DNS_CACHE_TTL, t0, |_, _| {
+            calls += 1;
+            Ok(vec![v6, v4])
+        })
+        .expect("first resolve");
+        assert_eq!(first, vec![v4, v6], "cached result must be IPv4-first");
+        assert_eq!(calls, 1);
+
+        // Within TTL (and different host casing): served from cache without calling resolver.
+        let second = resolve_with_cache(
+            &cache,
+            "example.com",
+            443,
+            DNS_CACHE_TTL,
+            t0 + Duration::from_secs(30),
+            |_, _| {
+                calls += 1;
+                Ok(vec![v4_new])
+            },
+        )
+        .expect("cached resolve");
+        assert_eq!(second, vec![v4, v6]);
+        assert_eq!(calls, 1);
+
+        // At/after TTL: cache entry expires and resolver is called again.
+        let third = resolve_with_cache(
+            &cache,
+            "example.com",
+            443,
+            DNS_CACHE_TTL,
+            t0 + DNS_CACHE_TTL,
+            |_, _| {
+                calls += 1;
+                Ok(vec![v4_new])
+            },
+        )
+        .expect("refreshed resolve");
+        assert_eq!(third, vec![v4_new]);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn dns_cache_respects_per_session_allow_filter() {
+        let lo_host = "dns-cache-loopback-test.invalid";
+        let mixed_host = "dns-cache-mixed-test.invalid";
+        let lo_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let pub_addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let now = Instant::now();
+
+        {
+            let mut guard = DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert((lo_host.to_string(), 443), (now, vec![lo_addr]));
+            guard.insert((mixed_host.to_string(), 443), (now, vec![pub_addr, lo_addr]));
+        }
+
+        let public_only = NetSession::new(Arc::new(is_public_address));
+        assert!(
+            public_only.resolve_allowed_addrs(lo_host, 443).is_none(),
+            "public-only session must reject cached loopback address"
+        );
+        assert_eq!(
+            public_only.open(lo_host.as_bytes(), 443, false),
+            -1,
+            "open() must reject cached loopback address"
+        );
+        assert!(
+            public_only.resolve_allowed_addrs(mixed_host, 443).is_none(),
+            "public-only session must reject cached mixed public+private record set"
+        );
+
+        let allow_loopback =
+            NetSession::new(Arc::new(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(
+            allow_loopback.resolve_allowed_addrs(lo_host, 443),
+            Some(vec![lo_addr]),
+            "session allowing loopback must accept cached loopback entry"
+        );
+        assert!(
+            allow_loopback
+                .resolve_allowed_addrs(mixed_host, 443)
+                .is_none(),
+            "session allowing only loopback must reject cached record set containing 8.8.8.8"
+        );
+
+        let mut guard = DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(lo_host.to_string(), 443));
+        guard.remove(&(mixed_host.to_string(), 443));
     }
 }

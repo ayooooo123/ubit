@@ -608,6 +608,61 @@ async fn webm_mkv_remux_and_opus_flac_passthrough_without_ffmpeg() {
 }
 
 #[tokio::test]
+async fn info_json_serializes_format_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let html = format!(
+                    "<html><head><title>Header Check</title><meta property=\"og:title\" content=\"Header Check\"><meta property=\"og:video\" content=\"http://127.0.0.1:{port}/clip.mp4\"></head></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = Client::with_address_filter(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    // Page extracted by GenericExtractor populates format.headers["Referer"].
+    let page_url = format!("http://127.0.0.1:{port}/watch");
+    let info = client
+        .info_json(&page_url, InfoOptions::default())
+        .await
+        .expect("page info_json succeeds");
+    let fmt = &info["formats"][0];
+    assert_eq!(
+        fmt["headers"]["Referer"].as_str(),
+        Some(page_url.as_str()),
+        "MediaFormat::to_json must emit populated headers: {fmt}"
+    );
+
+    // Direct file URL has empty headers and must omit the "headers" key.
+    let direct_url = format!("http://127.0.0.1:{port}/clip.mp4");
+    let direct = client
+        .info_json(&direct_url, InfoOptions::default())
+        .await
+        .expect("direct info_json succeeds");
+    assert!(
+        direct["formats"][0].get("headers").is_none(),
+        "empty headers must be omitted: {}",
+        direct["formats"][0]
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "hits live rumble.com"]
 async fn rumble_channel_search_live() {
     let client = Client::new();

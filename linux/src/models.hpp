@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <optional>
 #include <set>
 #include <sys/stat.h>
 #include <cerrno>
@@ -38,6 +39,11 @@ struct MediaFormat {
     ByteRange init_range{0, -1};
     ByteRange index_range{0, -1};
     std::string audio_track_url;
+    std::string language;
+    std::string audio_track_id;
+    std::string audio_track_name;
+    std::optional<bool> audio_is_default;
+    bool is_original = false;
     bool is_live = false;
 
     bool has_video() const {
@@ -108,6 +114,24 @@ struct MediaFormat {
         if (bitrate > 0) j["bitrate"] = bitrate;
         if (filesize > 0) j["filesize"] = filesize;
         if (!quality_label.empty()) j["qualityLabel"] = quality_label;
+        if (!language.empty()) j["language"] = language;
+        if (!audio_track_id.empty()) j["audioTrackId"] = audio_track_id;
+        if (!audio_track_name.empty()) j["audioTrackName"] = audio_track_name;
+        if (audio_is_default.has_value()) j["audioIsDefault"] = *audio_is_default;
+        if (is_original) j["isOriginal"] = true;
+        if (!audio_track_id.empty() || !audio_track_name.empty() || audio_is_default.has_value()) {
+            Json at = Json::object();
+            if (!audio_track_id.empty()) at["id"] = audio_track_id;
+            if (!audio_track_name.empty()) at["displayName"] = audio_track_name;
+            if (audio_is_default.has_value()) at["audioIsDefault"] = *audio_is_default;
+            j["audioTrack"] = std::move(at);
+        }
+        if (index_range.end > 0 && index_range.end >= index_range.start) {
+            Json ir = Json::object();
+            ir["start"] = index_range.start;
+            ir["end"] = index_range.end;
+            j["indexRange"] = std::move(ir);
+        }
         j["isLive"] = is_live;
         return j;
     }

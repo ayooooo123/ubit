@@ -2,6 +2,7 @@
 //! zero-FFmpeg fast-start MP4/M4A muxing, verified `rustls` TLS, and public-IP SSRF protection.
 
 mod net;
+pub mod stream;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt;

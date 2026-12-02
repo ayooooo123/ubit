@@ -78,11 +78,15 @@ public enum FormatSelector {
             let parts = explicit.split(separator: "+").map(String.init)
             if parts.count == 2 {
                 guard let v = formats.first(where: { $0.id == parts[0] }),
-                      let a = formats.first(where: { $0.id == parts[1] }) else {
+                      let a = formats
+                        .filter({ $0.id == parts[1] })
+                        .max(by: { audioTrackScore($0) < audioTrackScore($1) }) else {
                     throw NSError(domain: "FormatSelector", code: 2, userInfo: [NSLocalizedDescriptionKey: "Requested format IDs '\(explicit)' not available."])
                 }
                 return SelectedStreams(video: v, audio: a)
-            } else if let single = formats.first(where: { $0.id == explicit }) {
+            } else if let single = formats
+                .filter({ $0.id == explicit })
+                .max(by: { (($0.hasAudio && !$0.hasVideo) ? audioTrackScore($0) : 0) < (($1.hasAudio && !$1.hasVideo) ? audioTrackScore($1) : 0) }) {
                 if single.hasVideo && !single.hasAudio {
                     let bestA = pickBestAudio(from: formats, preferAAC: options.preferCompatible || single.ext == "mp4")
                     return SelectedStreams(video: single, audio: bestA)
@@ -145,11 +149,43 @@ public enum FormatSelector {
         return SelectedStreams(video: chosenVideo, audio: chosenAudio)
     }
 
+    public static func audioTrackScore(_ f: MediaFormat) -> Int {
+        var score = 0
+        let trackId = (f.audioTrackId ?? "").lowercased()
+        let display = (f.audioTrackName ?? "").lowercased()
+        let lang = (f.language ?? "").lowercased()
+        if f.audioIsDefault == true { score += 1000 }
+        let isOrig = (f.isOriginal == true)
+            || display.range(of: #"\b(original|orig)\b"#, options: .regularExpression) != nil
+            || lang.contains("orig")
+            || trackId.hasSuffix(".4")
+        if isOrig { score += 500 }
+        if display.range(of: #"\b(dubbed|descriptive)\b"#, options: .regularExpression) != nil {
+            score -= 400
+        } else if f.audioIsDefault == false && !isOrig {
+            score -= 250
+        }
+        let hasTrack = !trackId.isEmpty || !display.isEmpty || f.audioIsDefault != nil
+        if !hasTrack && lang.isEmpty { score += 200 }
+        if lang.range(of: #"^en\b"#, options: .regularExpression) != nil
+            || trackId.range(of: #"^en\b"#, options: .regularExpression) != nil
+            || display.range(of: #"\benglish\b"#, options: .regularExpression) != nil {
+            score += 100
+        }
+        return score
+    }
+
     public static func pickBestAudio(from formats: [MediaFormat], preferAAC: Bool) -> MediaFormat? {
         let audioOnly = formats.filter { $0.hasAudio && !$0.hasVideo }
         guard !audioOnly.isEmpty else { return nil }
         return audioOnly.sorted { lhs, rhs in
+            let ls = audioTrackScore(lhs)
+            let rs = audioTrackScore(rhs)
+            let lok = ls >= 0
+            let rok = rs >= 0
+            if lok != rok { return lok }
             if preferAAC && lhs.isAAC != rhs.isAAC { return lhs.isAAC }
+            if ls != rs { return ls > rs }
             return (lhs.bitrate ?? lhs.filesize ?? 0) > (rhs.bitrate ?? rhs.filesize ?? 0)
         }.first
     }

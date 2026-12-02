@@ -1354,8 +1354,48 @@ public:
                 mf.filesize = f["contentLength"].i64();
                 mf.quality_label = f["qualityLabel"].str();
                 mf.headers["User-Agent"] = prof.ua;
+                if (f["initRange"].is_obj()) {
+                    mf.init_range = {f["initRange"]["start"].i64(), f["initRange"]["end"].i64()};
+                }
                 if (f["indexRange"].is_obj()) {
                     mf.index_range = {f["indexRange"]["start"].i64(), f["indexRange"]["end"].i64()};
+                }
+                if (f["audioTrack"].is_obj()) {
+                    const Json& at = f["audioTrack"];
+                    mf.audio_track_id = at["id"].str();
+                    mf.audio_track_name = at["displayName"].str();
+                    if (at.has("audioIsDefault")) {
+                        mf.audio_is_default = at["audioIsDefault"].boolean();
+                    }
+                }
+                if (f.has("language")) {
+                    mf.language = f["language"].str();
+                } else if (!mf.audio_track_id.empty()) {
+                    auto dot = mf.audio_track_id.find('.');
+                    mf.language = (dot == std::string::npos) ? mf.audio_track_id : mf.audio_track_id.substr(0, dot);
+                }
+                {
+                    auto has_word = [](const std::string& hay, const std::string& needle) -> bool {
+                        size_t p = 0;
+                        while ((p = hay.find(needle, p)) != std::string::npos) {
+                            bool left_ok = (p == 0) || !std::isalnum((unsigned char)hay[p - 1]);
+                            bool right_ok = (p + needle.size() == hay.size()) || !std::isalnum((unsigned char)hay[p + needle.size()]);
+                            if (left_ok && right_ok) return true;
+                            p += needle.size();
+                        }
+                        return false;
+                    };
+                    std::string low_id = strutil::to_lower(mf.audio_track_id);
+                    std::string low_name = strutil::to_lower(mf.audio_track_name);
+                    std::string low_lang = strutil::to_lower(mf.language);
+                    bool dub_or_desc = has_word(low_name, "dubbed") || has_word(low_name, "descriptive");
+                    bool ends_dot4 = low_id.size() >= 2 && low_id.compare(low_id.size() - 2, 2, ".4") == 0;
+                    mf.is_original = !dub_or_desc && (
+                        ends_dot4 ||
+                        has_word(low_name, "original") ||
+                        has_word(low_name, "orig") ||
+                        low_lang.find("orig") != std::string::npos
+                    );
                 }
                 parsed.push_back(std::move(mf));
             }

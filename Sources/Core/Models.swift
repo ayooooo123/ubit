@@ -37,6 +37,11 @@ public struct MediaFormat: Codable, Sendable {
     public var initRange: ByteRange?
     public var indexRange: ByteRange?
     public var audioTrackURL: String? // for HLS separate audio rendition
+    public var language: String?
+    public var audioTrackId: String?
+    public var audioTrackName: String?
+    public var audioIsDefault: Bool?
+    public var isOriginal: Bool?
     public var isLive: Bool
 
     public init(
@@ -57,6 +62,11 @@ public struct MediaFormat: Codable, Sendable {
         initRange: ByteRange? = nil,
         indexRange: ByteRange? = nil,
         audioTrackURL: String? = nil,
+        language: String? = nil,
+        audioTrackId: String? = nil,
+        audioTrackName: String? = nil,
+        audioIsDefault: Bool? = nil,
+        isOriginal: Bool? = nil,
         isLive: Bool = false
     ) {
         self.id = id
@@ -76,6 +86,11 @@ public struct MediaFormat: Codable, Sendable {
         self.initRange = initRange
         self.indexRange = indexRange
         self.audioTrackURL = audioTrackURL
+        self.language = language
+        self.audioTrackId = audioTrackId
+        self.audioTrackName = audioTrackName
+        self.audioIsDefault = audioIsDefault
+        self.isOriginal = isOriginal
         self.isLive = isLive
     }
 

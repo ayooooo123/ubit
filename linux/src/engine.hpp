@@ -53,11 +53,57 @@ struct SelectedPair {
     std::string display_quality() const { return video ? video->display_quality() : (audio ? audio->display_quality() : "Audio"); }
 };
 
+inline int audio_track_score(const MediaFormat& f) {
+    int score = 0;
+    std::string track_id = strutil::to_lower(f.audio_track_id);
+    std::string display = strutil::to_lower(f.audio_track_name);
+    std::string lang = strutil::to_lower(f.language);
+
+    auto has_word = [](const std::string& hay, const std::string& needle) -> bool {
+        size_t pos = 0;
+        while ((pos = hay.find(needle, pos)) != std::string::npos) {
+            bool left_ok = (pos == 0) || !std::isalnum((unsigned char)hay[pos - 1]);
+            bool right_ok = (pos + needle.size() == hay.size()) || !std::isalnum((unsigned char)hay[pos + needle.size()]);
+            if (left_ok && right_ok) return true;
+            pos += needle.size();
+        }
+        return false;
+    };
+    auto ends_with = [](const std::string& s, const std::string& suf) -> bool {
+        return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    auto starts_with_en = [](const std::string& s) -> bool {
+        return s.rfind("en", 0) == 0 && (s.size() == 2 || !std::isalnum((unsigned char)s[2]));
+    };
+
+    if (f.audio_is_default.has_value() && *f.audio_is_default) score += 1000;
+    bool is_orig = f.is_original || has_word(display, "original") || has_word(display, "orig")
+        || lang.find("orig") != std::string::npos || ends_with(track_id, ".4");
+    if (is_orig) score += 500;
+
+    bool is_dub_or_desc = has_word(display, "dubbed") || has_word(display, "descriptive");
+    if (is_dub_or_desc) {
+        score -= 400;
+    } else if (f.audio_is_default.has_value() && !*f.audio_is_default && !is_orig) {
+        score -= 250;
+    }
+
+    bool has_track = !track_id.empty() || !display.empty() || f.audio_is_default.has_value();
+    if (!has_track && lang.empty()) score += 200;
+    if (starts_with_en(lang) || starts_with_en(track_id) || has_word(display, "english")) score += 100;
+    return score;
+}
+
 inline const MediaFormat* pick_best_audio(const std::vector<MediaFormat>& fmts, bool prefer_aac, bool prefer_webm = false) {
     std::vector<const MediaFormat*> cands;
     for (const auto& f : fmts) if (f.has_audio() && !f.has_video()) cands.push_back(&f);
     if (cands.empty()) return nullptr;
     std::sort(cands.begin(), cands.end(), [&](const MediaFormat* a, const MediaFormat* b) {
+        int sa = audio_track_score(*a);
+        int sb = audio_track_score(*b);
+        bool a_ok = sa >= 0;
+        bool b_ok = sb >= 0;
+        if (a_ok != b_ok) return a_ok;
         if (prefer_webm) {
             bool aw = strutil::to_lower(a->ext) == "webm";
             bool bw = strutil::to_lower(b->ext) == "webm";
@@ -65,6 +111,7 @@ inline const MediaFormat* pick_best_audio(const std::vector<MediaFormat>& fmts, 
         } else if (prefer_aac && a->is_aac() != b->is_aac()) {
             return a->is_aac();
         }
+        if (sa != sb) return sa > sb;
         int64_t ba = a->bitrate ? a->bitrate : a->filesize;
         int64_t bb = b->bitrate ? b->bitrate : b->filesize;
         return ba > bb;
@@ -79,15 +126,30 @@ inline SelectedPair select_formats(const std::vector<MediaFormat>& fmts, const D
         if (plus != std::string::npos) {
             std::string vid = opts.format_selector.substr(0, plus), aid = opts.format_selector.substr(plus + 1);
             const MediaFormat *vf = nullptr, *af = nullptr;
-            for (const auto& f : fmts) { if (f.id == vid) vf = &f; if (f.id == aid) af = &f; }
+            int best_af_score = -1000000;
+            for (const auto& f : fmts) {
+                if (f.id == vid && !vf) vf = &f;
+                if (f.id == aid) {
+                    int sc = audio_track_score(f);
+                    if (!af || sc > best_af_score) { af = &f; best_af_score = sc; }
+                }
+            }
             if (!vf || !af) throw std::runtime_error("Format IDs not found: " + opts.format_selector);
             return {vf, af};
         }
+        const MediaFormat* best_match = nullptr;
+        int best_match_score = -1000000;
         for (const auto& f : fmts) {
             if (f.id == opts.format_selector) {
-                if (f.has_video() && !f.has_audio()) return {&f, pick_best_audio(fmts, opts.prefer_compatible && f.ext != "webm", f.ext == "webm")};
-                return f.has_video() ? SelectedPair{&f, nullptr} : SelectedPair{nullptr, &f};
+                int sc = (f.has_audio() && !f.has_video()) ? audio_track_score(f) : 0;
+                if (!best_match || sc > best_match_score) { best_match = &f; best_match_score = sc; }
             }
+        }
+        if (best_match) {
+            if (best_match->has_video() && !best_match->has_audio()) {
+                return {best_match, pick_best_audio(fmts, opts.prefer_compatible && best_match->ext != "webm", best_match->ext == "webm")};
+            }
+            return best_match->has_video() ? SelectedPair{best_match, nullptr} : SelectedPair{nullptr, best_match};
         }
         throw std::runtime_error("Format ID not found: " + opts.format_selector);
     }

@@ -272,6 +272,21 @@ public struct YouTubeExtractor: SiteExtractor {
                     idxR = ByteRange(start: s, end: e)
                 }
 
+                let audioTrackObj = f["audioTrack"] as? [String: Any]
+                let trackId = audioTrackObj?["id"] as? String
+                let trackName = audioTrackObj?["displayName"] as? String
+                let audioIsDefault = audioTrackObj?["audioIsDefault"] as? Bool
+                let lang = (f["language"] as? String) ?? trackId?.split(separator: ".").first.map(String.init)
+                let lowId = (trackId ?? "").lowercased()
+                let lowName = (trackName ?? "").lowercased()
+                let lowLang = (lang ?? "").lowercased()
+                let isDubOrDesc = lowName.range(of: #"\b(dubbed|descriptive)\b"#, options: .regularExpression) != nil
+                let isOrig = !isDubOrDesc && (
+                    lowId.hasSuffix(".4") ||
+                    lowName.range(of: #"\b(original|orig)\b"#, options: .regularExpression) != nil ||
+                    lowLang.contains("orig")
+                )
+
                 parsed.append(MediaFormat(
                     id: String(itag),
                     url: finalStreamURL,
@@ -288,7 +303,12 @@ public struct YouTubeExtractor: SiteExtractor {
                     qualityLabel: qLabel,
                     headers: ["User-Agent": profile.userAgent],
                     initRange: initR,
-                    indexRange: idxR
+                    indexRange: idxR,
+                    language: lang,
+                    audioTrackId: trackId,
+                    audioTrackName: trackName,
+                    audioIsDefault: audioIsDefault,
+                    isOriginal: isOrig ? true : nil
                 ))
             }
 

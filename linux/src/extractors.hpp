@@ -800,7 +800,7 @@ struct RumbleExtractor {
         }
         if (!have) throw std::runtime_error(last_error.empty() ? "Rumble embed API returned no video data for " + vid : last_error);
 
-        const bool is_live = obj["live"].i64() != 0;
+        const bool is_live = obj["live"].i64() == 2 || (obj["live"].i64() != 0 && obj["duration"].dbl() <= 0.0);
         const double top_fps = obj["fps"].dbl();
 
         MediaInfo info;
@@ -1359,6 +1359,19 @@ public:
         Json chosen_resp;
         std::vector<MediaFormat> chosen_fmts;
         std::string hls_manifest, hls_ua, last_reason;
+        bool detected_live = false;
+
+        if (watch_ipr.is_obj()) {
+            const Json& wvd = watch_ipr["videoDetails"];
+            if (wvd.is_obj() && wvd["isLiveContent"].boolean() && (wvd["isLive"].boolean() || wvd["lengthSeconds"].dbl() == 0.0)) {
+                detected_live = true;
+            }
+            const Json& wsd = watch_ipr["streamingData"];
+            if (wsd.is_obj() && wsd.has("hlsManifestUrl") && !wsd["hlsManifestUrl"].str().empty()) {
+                hls_manifest = wsd["hlsManifestUrl"].str();
+                hls_ua = profiles[0].ua;
+            }
+        }
 
         for (const auto& prof : profiles) {
             Json resp = call_player(client, vid, prof, visitor_data);
@@ -1369,10 +1382,18 @@ public:
                 if (!r.empty()) last_reason = r;
                 continue;
             }
+            const Json& rvd = resp["videoDetails"];
+            const bool resp_live = rvd.is_obj() && rvd["isLiveContent"].boolean() && (rvd["isLive"].boolean() || rvd["lengthSeconds"].dbl() == 0.0);
+            if (resp_live) detected_live = true;
+
             const Json& sd = resp["streamingData"];
-            if (hls_manifest.empty() && sd.has("hlsManifestUrl")) {
+            if (sd.has("hlsManifestUrl") && !sd["hlsManifestUrl"].str().empty()) {
                 hls_manifest = sd["hlsManifestUrl"].str();
                 hls_ua = prof.ua;
+            }
+            if (detected_live && !hls_manifest.empty()) {
+                chosen_resp = resp;
+                break;
             }
 
             std::vector<Json> raw_fmts;
@@ -1479,14 +1500,19 @@ public:
         info.author = vd["author"].str();
         info.description = vd["shortDescription"].str();
         info.duration = vd["lengthSeconds"].dbl();
-        info.is_live = vd["isLiveContent"].boolean() && (vd["isLive"].boolean() || info.duration == 0.0);
+        info.is_live = detected_live || (vd["isLiveContent"].boolean() && (vd["isLive"].boolean() || info.duration == 0.0));
         info.upload_date = mf_r["publishDate"].str().substr(0, 10);
         info.thumbnail = "https://i.ytimg.com/vi/" + vid + "/maxresdefault.jpg";
-        info.formats = std::move(chosen_fmts);
-
-        if ((info.is_live || info.formats.empty()) && !hls_manifest.empty()) {
+        if (info.is_live && !hls_manifest.empty()) {
             auto hfmts = HLSEngine::extract_formats(client, hls_manifest, {{"User-Agent", hls_ua}}, "hls");
-            for (auto& hf : hfmts) { hf.is_live = info.is_live; info.formats.push_back(std::move(hf)); }
+            for (auto& hf : hfmts) { hf.is_live = true; info.formats.push_back(std::move(hf)); }
+            if (info.formats.empty()) info.formats = std::move(chosen_fmts);
+        } else {
+            info.formats = std::move(chosen_fmts);
+            if (info.formats.empty() && !hls_manifest.empty()) {
+                auto hfmts = HLSEngine::extract_formats(client, hls_manifest, {{"User-Agent", hls_ua}}, "hls");
+                for (auto& hf : hfmts) { hf.is_live = info.is_live; info.formats.push_back(std::move(hf)); }
+            }
         }
         if (info.formats.empty()) throw std::runtime_error("YouTube: " + (last_reason.empty() ? "No playable non-DRM streams" : last_reason));
 

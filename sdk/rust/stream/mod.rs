@@ -11,6 +11,7 @@
 
 pub mod audio;
 pub mod hls_ts;
+pub mod ts_mux;
 pub mod virtual_webm;
 
 pub use audio::{
@@ -20,9 +21,12 @@ pub use audio::{
 };
 pub use hls_ts::{
     clamp_partial_range, parse_client_range, parse_hls_ts_segments, parse_master_best_variant,
-    parse_r_range_size, plan_next_prefetch, resolve_relative_url, BlockReadPlan, HlsBlockCache,
-    HlsTsError, HlsTsPlaylist, HlsTsSegment, UpstreamSlice, CACHE_BLOCK_SIZE, MAX_CACHE_BLOCKS,
-    MAX_PARTIAL_BYTES,
+    parse_master_variants, parse_r_range_size, plan_next_prefetch, resolve_relative_url,
+    BlockReadPlan, HlsBlockCache, HlsMasterVariant, HlsTsError, HlsTsPlaylist, HlsTsSegment,
+    UpstreamSlice, CACHE_BLOCK_SIZE, MAX_CACHE_BLOCKS, MAX_PARTIAL_BYTES,
+};
+pub use ts_mux::{
+    merge_ts_video_and_audio, mpeg2_crc32, parse_id3_transport_timestamp, LiveTsMuxState,
 };
 pub use virtual_webm::{
     build_range_request_target, build_virtual_webm_layout, encode_id, encode_uint,

@@ -199,8 +199,11 @@ public struct YouTubeExtractor: SiteExtractor {
 
         var chosenResp: [String: Any]?
         var chosenFormats: [MediaFormat] = []
-        var chosenHLSManifest: String?
+        var chosenHLSManifest: String? = (watchCtx.playerResponse?["streamingData"] as? [String: Any])?["hlsManifestUrl"] as? String
         var chosenHLSUA: String = Self.visionOSProfile.userAgent
+        var detectedLive = ((watchCtx.playerResponse?["videoDetails"] as? [String: Any])?["isLiveContent"] as? Bool == true) &&
+            (((watchCtx.playerResponse?["videoDetails"] as? [String: Any])?["isLive"] as? Bool == true) ||
+             ((watchCtx.playerResponse?["videoDetails"] as? [String: Any])?["lengthSeconds"] as? String).flatMap(Double.init) == 0)
         var cachedSolver: JSPlayerCipherSolver?
         var loadedSolver = false
         var lastReason: String?
@@ -221,11 +224,20 @@ public struct YouTubeExtractor: SiteExtractor {
                 }
                 continue
             }
+            if let rvd = resp["videoDetails"] as? [String: Any],
+               rvd["isLiveContent"] as? Bool == true,
+               (rvd["isLive"] as? Bool == true || (rvd["lengthSeconds"] as? String).flatMap(Double.init) == 0) {
+                detectedLive = true
+            }
             guard let sd = resp["streamingData"] as? [String: Any] else { continue }
 
-            if chosenHLSManifest == nil, let hlsM = sd["hlsManifestUrl"] as? String {
+            if let hlsM = sd["hlsManifestUrl"] as? String, !hlsM.isEmpty {
                 chosenHLSManifest = hlsM
                 chosenHLSUA = profile.userAgent
+            }
+            if detectedLive, chosenHLSManifest != nil {
+                chosenResp = resp
+                break
             }
 
             let rawFmts = ((sd["formats"] as? [[String: Any]]) ?? []) + ((sd["adaptiveFormats"] as? [[String: Any]]) ?? [])
@@ -345,14 +357,22 @@ public struct YouTubeExtractor: SiteExtractor {
         let author = (details["author"] as? String)
         let description = (details["shortDescription"] as? String) ?? ((micro?["description"] as? [String: Any])?["simpleText"] as? String)
         let duration = (details["lengthSeconds"] as? String).flatMap(Double.init)
-        let isLive = (details["isLiveContent"] as? Bool == true) && ((details["isLive"] as? Bool == true) || duration == 0)
+        let isLive = detectedLive || ((details["isLiveContent"] as? Bool == true) && ((details["isLive"] as? Bool == true) || duration == 0))
         let uploadDate = (micro?["publishDate"] as? String).map { String($0.prefix(10)) }
         let thumb = "https://i.ytimg.com/vi/\(videoID)/maxresdefault.jpg"
 
-        var formats = chosenFormats
-        // Append HLS m3u8 variants (live streams, or resilient fallback if all HTTPS streams were gated)
-        if let hlsManifest = chosenHLSManifest ?? ((watchCtx.playerResponse?["streamingData"] as? [String: Any])?["hlsManifestUrl"] as? String) {
-            if isLive || formats.isEmpty {
+        var formats: [MediaFormat] = []
+        if isLive, let hlsManifest = chosenHLSManifest {
+            if let hlsFmts = try? await HLSEngine.extractFormats(client: client, playlistURL: hlsManifest, headers: ["User-Agent": chosenHLSUA], idPrefix: "hls") {
+                for var hf in hlsFmts {
+                    hf.isLive = true
+                    formats.append(hf)
+                }
+            }
+            if formats.isEmpty { formats = chosenFormats }
+        } else {
+            formats = chosenFormats
+            if formats.isEmpty, let hlsManifest = chosenHLSManifest {
                 if let hlsFmts = try? await HLSEngine.extractFormats(client: client, playlistURL: hlsManifest, headers: ["User-Agent": chosenHLSUA], idPrefix: "hls") {
                     for var hf in hlsFmts {
                         hf.isLive = isLive

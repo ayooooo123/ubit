@@ -119,6 +119,7 @@ struct MediaFormat {
         if (!audio_track_name.empty()) j["audioTrackName"] = audio_track_name;
         if (audio_is_default.has_value()) j["audioIsDefault"] = *audio_is_default;
         if (is_original) j["isOriginal"] = true;
+        if (!audio_track_url.empty()) j["audioTrackURL"] = audio_track_url;
         if (!audio_track_id.empty() || !audio_track_name.empty() || audio_is_default.has_value()) {
             Json at = Json::object();
             if (!audio_track_id.empty()) at["id"] = audio_track_id;

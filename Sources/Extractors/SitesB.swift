@@ -502,7 +502,8 @@ public struct RumbleExtractor: SiteExtractor {
         }
 
         let liveFlag = (obj["live"] as? NSNumber)?.intValue ?? 0
-        let isLive = liveFlag != 0
+        let rawDur = (obj["duration"] as? NSNumber)?.doubleValue ?? 0
+        let isLive = liveFlag == 2 || (liveFlag != 0 && rawDur <= 0)
         let topFPS = (obj["fps"] as? NSNumber)?.doubleValue
 
         var formats: [MediaFormat] = []

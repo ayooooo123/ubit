@@ -780,3 +780,120 @@ async fn rumble_channel_rich_meta_live() {
         }
     }
 }
+
+#[test]
+fn merge_ts_video_and_packed_adts_audio_decodes_cleanly_in_ffmpeg() {
+    let tmp = std::env::temp_dir().join(format!("ubit-ts-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let vid_path = tmp.join("video_only.ts");
+    let aud_path = tmp.join("audio_only.aac");
+    let st1 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=320x180:rate=30",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
+            vid_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg video");
+    assert!(st1.success());
+
+    let st2 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2:sample_rate=44100",
+            "-c:a",
+            "aac",
+            "-f",
+            "adts",
+            aud_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg audio");
+    assert!(st2.success());
+
+    let vid_bytes = std::fs::read(&vid_path).unwrap();
+    let adts_bytes = std::fs::read(&aud_path).unwrap();
+
+    // Prepend RFC 8216 §3.4 ID3 PRIV com.apple.streaming.transportStreamTimestamp (matching YouTube Live).
+    const OWNER: &[u8] = b"com.apple.streaming.transportStreamTimestamp\0";
+    let pts: u64 = 126_000; // 1.4s matches ffmpeg mpegts default start_pts
+    let frame_len = OWNER.len() + 8;
+    let tag_len = 10 + frame_len;
+    let mut packed_aud = Vec::with_capacity(10 + tag_len + adts_bytes.len());
+    packed_aud.extend_from_slice(b"ID3");
+    packed_aud.extend_from_slice(&[3, 0, 0]);
+    packed_aud.push(((tag_len >> 21) & 0x7F) as u8);
+    packed_aud.push(((tag_len >> 14) & 0x7F) as u8);
+    packed_aud.push(((tag_len >> 7) & 0x7F) as u8);
+    packed_aud.push((tag_len & 0x7F) as u8);
+    packed_aud.extend_from_slice(b"PRIV");
+    packed_aud.extend_from_slice(&(frame_len as u32).to_be_bytes());
+    packed_aud.extend_from_slice(&[0, 0]);
+    packed_aud.extend_from_slice(OWNER);
+    packed_aud.extend_from_slice(&pts.to_be_bytes());
+    packed_aud.extend_from_slice(&adts_bytes);
+
+    let mut state = ubit::stream::LiveTsMuxState::new();
+    let merged = ubit::stream::merge_ts_video_and_audio(&vid_bytes, &packed_aud, &mut state);
+    let out_path = tmp.join("merged.ts");
+    std::fs::write(&out_path, &merged).unwrap();
+
+    let (streams, dur) = ffprobe_streams_and_duration(&out_path);
+    assert_eq!(streams, vec!["audio:aac".to_string(), "video:h264".to_string()]);
+    assert!(dur >= 1.5, "expected ~2s merged TS, got {dur}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+#[ignore = "hits live youtube.com and rumble.com"]
+async fn youtube_and_rumble_live_info_exposes_hls_and_audio_track() {
+    let client = Client::new();
+    let yt = client
+        .info_json(
+            "https://www.youtube.com/watch?v=s8jwYhmjGI4",
+            InfoOptions::default(),
+        )
+        .await
+        .expect("youtube live info");
+    assert_eq!(yt["isLive"].as_bool(), Some(true));
+    let yt_fmts = yt["formats"].as_array().expect("yt formats");
+    assert!(!yt_fmts.is_empty());
+    let has_audio_track = yt_fmts.iter().any(|f| {
+        f["proto"].as_str() == Some("hls")
+            && f["audioTrackURL"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("http"))
+    });
+    println!("YouTube live formats: {} (has audioTrackURL={has_audio_track})", yt_fmts.len());
+    assert!(has_audio_track, "expected audioTrackURL on YouTube live HLS variants");
+
+    let rm = client
+        .info_json(
+            "https://rumble.com/v7jbktm-live-nvidia-ceo-jensen-huang-testifies-before-the-senate.html",
+            InfoOptions::default(),
+        )
+        .await
+        .expect("rumble live info");
+    assert_eq!(rm["isLive"].as_bool(), Some(true));
+    let rm_fmts = rm["formats"].as_array().expect("rumble formats");
+    assert!(rm_fmts.iter().any(|f| f["proto"].as_str() == Some("hls")));
+    println!("Rumble live formats: {}", rm_fmts.len());
+}

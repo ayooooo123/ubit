@@ -763,3 +763,70 @@ fn hls_prefetch_planner_schedules_one_block_ahead_when_eligible() {
         None
     );
 }
+
+#[test]
+fn hls_live_playlist_tracks_media_sequence_and_starts_at_live_edge() {
+    let m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:5
+#EXT-X-MEDIA-SEQUENCE:2045
+#EXTINF:5.0,
+seg_2045.ts
+#EXTINF:5.0,
+seg_2046.ts
+#EXTINF:5.0,
+seg_2047.ts
+#EXTINF:5.0,
+seg_2048.ts
+#EXTINF:5.0,
+seg_2049.ts
+#EXTINF:5.0,
+seg_2050.ts
+";
+    let pl = parse_hls_ts_segments("https://cdn.example/live/index.m3u8", m3u8).unwrap();
+    assert!(pl.is_live);
+    assert_eq!(pl.total_size, 0);
+    assert_eq!(pl.media_sequence, 2045);
+    assert!((pl.target_duration_secs - 5.0).abs() < 1e-6);
+    assert_eq!(pl.live_poll_interval_ms(), 2500);
+
+    let initial = pl.next_live_segments(None, 3);
+    assert_eq!(initial.len(), 3);
+    assert_eq!(initial[0].media_sequence, 2048);
+    assert_eq!(initial[2].media_sequence, 2050);
+
+    let after_2049 = pl.next_live_segments(Some(2049), 3);
+    assert_eq!(after_2049.len(), 1);
+    assert_eq!(after_2049[0].media_sequence, 2050);
+
+    assert!(pl.next_live_segments(Some(2050), 3).is_empty());
+}
+
+#[test]
+fn hls_master_variants_resolve_separate_audio_groups() {
+    let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Default\",DEFAULT=YES,URI=\"audio/234/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=4370178,RESOLUTION=1280x720,FRAME-RATE=60,AUDIO=\"234\"
+video/720/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=7171631,RESOLUTION=1920x1080,FRAME-RATE=60,AUDIO=\"234\"
+video/1080/index.m3u8
+";
+    let variants = ubit::stream::parse_master_variants(
+        "https://manifest.example/live/master.m3u8",
+        master,
+    );
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0].height, 720);
+    assert_eq!(variants[0].fps, 60);
+    assert_eq!(
+        variants[0].audio_url.as_deref(),
+        Some("https://manifest.example/live/audio/234/index.m3u8")
+    );
+    assert_eq!(variants[1].height, 1080);
+    assert_eq!(
+        variants[1].url,
+        "https://manifest.example/live/video/1080/index.m3u8"
+    );
+}

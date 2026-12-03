@@ -49,6 +49,8 @@ pub struct HlsTsSegment {
     pub size: u64,
     /// Starting byte offset inside the upstream resource (for `#EXT-X-BYTERANGE`).
     pub upstream_offset: u64,
+    /// HLS `#EXT-X-MEDIA-SEQUENCE` number for this segment.
+    pub media_sequence: u64,
 }
 
 /// Upstream fetch slice needed to satisfy part or all of a virtual byte range.
@@ -74,15 +76,65 @@ pub struct BlockReadPlan {
     pub prefetch_block: Option<u64>,
 }
 
-/// Parsed HLS media playlist mapped into a linear MPEG-TS byte space.
+/// A parsed variant from an HLS master playlist (`#EXT-X-STREAM-INF`), including any linked
+/// `#EXT-X-MEDIA:TYPE=AUDIO` rendition playlist URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsMasterVariant {
+    pub url: String,
+    pub audio_url: Option<String>,
+    pub bandwidth: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// Parsed HLS media playlist mapped into a linear MPEG-TS byte space.
+#[derive(Debug, Clone, PartialEq)]
 pub struct HlsTsPlaylist {
     pub segments: Vec<HlsTsSegment>,
-    /// Total virtual byte length when every segment has a known size, or `0` for unbounded streams.
+    /// Total virtual byte length when every segment has a known size and the playlist is VOD, or
+    /// `0` for unbounded / live streams.
     pub total_size: u64,
+    /// `true` when `#EXT-X-ENDLIST` is absent (live / sliding-window playlist).
+    pub is_live: bool,
+    /// Playlist `#EXT-X-MEDIA-SEQUENCE` starting sequence number.
+    pub media_sequence: u64,
+    /// Target segment duration in seconds (`#EXT-X-TARGETDURATION`, default `4.0`).
+    pub target_duration_secs: f64,
 }
 
 impl HlsTsPlaylist {
+    /// Returns the slice of live segments to emit next:
+    /// - On initial open (`last_emitted_seq == None`), starts near the live edge (`edge_segments`
+    ///   from the end of the playlist) so DVR playlists (e.g. Rumble 2-hour live DVR) start live
+    ///   instead of hours behind.
+    /// - On subsequent polls, returns only segments whose `media_sequence > last`.
+    pub fn next_live_segments(
+        &self,
+        last_emitted_seq: Option<u64>,
+        edge_segments: usize,
+    ) -> &[HlsTsSegment] {
+        if self.segments.is_empty() {
+            return &[];
+        }
+        match last_emitted_seq {
+            None => {
+                let keep = edge_segments.max(1);
+                let start = self.segments.len().saturating_sub(keep);
+                &self.segments[start..]
+            }
+            Some(last) => {
+                let pos = self.segments.partition_point(|s| s.media_sequence <= last);
+                &self.segments[pos..]
+            }
+        }
+    }
+
+    /// Recommended poll interval in milliseconds for live playlist refreshes.
+    pub fn live_poll_interval_ms(&self) -> u64 {
+        let half_ms = (self.target_duration_secs * 500.0).round() as u64;
+        half_ms.clamp(1_000, 3_000)
+    }
     /// Binary-searches for the segment containing virtual byte `offset`.
     pub fn find_segment_index(&self, offset: u64) -> Option<usize> {
         let mut lo = 0usize;
@@ -395,46 +447,135 @@ pub fn resolve_relative_url(base_url: &str, reference: &str) -> Result<String, H
     Ok(format!("{scheme}://{authority}{norm}{ref_tail}"))
 }
 
-/// Parses an HLS master playlist and returns the resolved URL of the highest-bandwidth variant.
-pub fn parse_master_best_variant(playlist_url: &str, body: &str) -> Option<String> {
-    let mut best: Option<(u64, String)> = None;
-    let mut pending_bw: Option<u64> = None;
+/// Parses an HLS master playlist into variant renditions, resolving any `#EXT-X-MEDIA:TYPE=AUDIO`
+/// group URIs onto matching `#EXT-X-STREAM-INF` entries.
+pub fn parse_master_variants(playlist_url: &str, body: &str) -> Vec<HlsMasterVariant> {
+    let mut audio_groups: HashMap<String, String> = HashMap::new();
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let attrs = parse_hls_attributes(rest);
+            if attrs.get("TYPE").map(String::as_str) == Some("AUDIO") {
+                if let (Some(gid), Some(uri)) = (attrs.get("GROUP-ID"), attrs.get("URI")) {
+                    if let Ok(resolved) = resolve_relative_url(playlist_url, uri) {
+                        if !audio_groups.contains_key(gid)
+                            || attrs.get("DEFAULT").map(String::as_str) == Some("YES")
+                        {
+                            audio_groups.insert(gid.clone(), resolved);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut variants = Vec::new();
+    let mut pending: Option<(u64, u32, u32, u32, Option<String>)> = None;
     for raw_line in body.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-            let bw = rest
-                .split(',')
-                .find_map(|part| {
-                    let trimmed = part.trim();
-                    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("BANDWIDTH=") {
-                        trimmed[10..].trim().parse::<u64>().ok()
-                    } else {
-                        None
-                    }
-                })
+            let attrs = parse_hls_attributes(rest);
+            let bw = attrs
+                .get("AVERAGE-BANDWIDTH")
+                .or_else(|| attrs.get("BANDWIDTH"))
+                .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            pending_bw = Some(bw);
+            let (width, height) = attrs
+                .get("RESOLUTION")
+                .and_then(|r| r.split_once(['x', 'X']))
+                .map(|(w, h)| (w.parse::<u32>().unwrap_or(0), h.parse::<u32>().unwrap_or(0)))
+                .unwrap_or((0, 0));
+            let fps = attrs
+                .get("FRAME-RATE")
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|f| f.round().max(0.0) as u32)
+                .unwrap_or(0);
+            let audio_url = attrs
+                .get("AUDIO")
+                .and_then(|gid| audio_groups.get(gid))
+                .cloned();
+            pending = Some((bw, width, height, fps, audio_url));
             continue;
         }
         if line.starts_with('#') {
             continue;
         }
-        if let Some(bw) = pending_bw.take() {
-            if let Ok(resolved) = resolve_relative_url(playlist_url, line) {
-                if best.as_ref().is_none_or(|(b, _)| bw >= *b) {
-                    best = Some((bw, resolved));
-                }
+        if let Some((bandwidth, width, height, fps, audio_url)) = pending.take() {
+            if let Ok(url) = resolve_relative_url(playlist_url, line) {
+                variants.push(HlsMasterVariant {
+                    url,
+                    audio_url,
+                    bandwidth,
+                    width,
+                    height,
+                    fps,
+                });
             }
+        }
+    }
+    variants
+}
+
+fn parse_hls_attributes(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = raw[k_start..i].trim().to_ascii_uppercase();
+        i += 1; // skip '='
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let s = raw[v_start..i].to_owned();
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            s
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            raw[v_start..i].trim().to_owned()
+        };
+        if !key.is_empty() {
+            out.insert(key, val);
+        }
+    }
+    out
+}
+
+/// Parses an HLS master playlist and returns the resolved URL of the highest-bandwidth variant.
+pub fn parse_master_best_variant(playlist_url: &str, body: &str) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for v in parse_master_variants(playlist_url, body) {
+        if best.as_ref().is_none_or(|(b, _)| v.bandwidth >= *b) {
+            best = Some((v.bandwidth, v.url));
         }
     }
     best.map(|(_, u)| u)
 }
 
 /// Parses an HLS media playlist into contiguous virtual MPEG-TS segments, supporting both
-/// `#EXT-X-BYTERANGE:len[@offset]` and Rumble-style `r_range=start-end` query parameters.
+/// `#EXT-X-BYTERANGE:len[@offset]` and Rumble-style `r_range=start-end` query parameters, as well
+/// as live sliding-window metadata (`#EXT-X-ENDLIST`, `#EXT-X-MEDIA-SEQUENCE`,
+/// `#EXT-X-TARGETDURATION`).
 pub fn parse_hls_ts_segments(
     playlist_url: &str,
     body: &str,
@@ -448,10 +589,31 @@ pub fn parse_hls_ts_segments(
     let mut all_sized = true;
     let mut pending_byterange: Option<(u64, Option<u64>)> = None;
     let mut next_br_offset = 0u64;
+    let mut has_endlist = false;
+    let mut media_sequence = 0u64;
+    let mut target_duration_secs = 4.0f64;
 
     for raw_line in body.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
+            continue;
+        }
+        if line == "#EXT-X-ENDLIST" || line.starts_with("#EXT-X-ENDLIST:") {
+            has_endlist = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(seq) = rest.trim().parse::<u64>() {
+                media_sequence = seq;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            if let Ok(td) = rest.trim().parse::<f64>() {
+                if td.is_finite() && td > 0.0 {
+                    target_duration_secs = td;
+                }
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
@@ -480,11 +642,13 @@ pub fn parse_hls_ts_segments(
             all_sized = false;
             (0, 0)
         };
+        let seg_seq = media_sequence.saturating_add(segments.len() as u64);
         segments.push(HlsTsSegment {
             url: resolved,
             offset,
             size,
             upstream_offset,
+            media_sequence: seg_seq,
         });
         offset = offset.saturating_add(size);
     }
@@ -495,10 +659,14 @@ pub fn parse_hls_ts_segments(
             "HLS playlist contains no media segments",
         ));
     }
+    let is_live = !has_endlist && !all_sized;
     let total_size = if all_sized { offset } else { 0 };
     Ok(HlsTsPlaylist {
         segments,
         total_size,
+        is_live,
+        media_sequence,
+        target_duration_secs,
     })
 }
 

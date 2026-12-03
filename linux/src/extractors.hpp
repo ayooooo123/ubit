@@ -1208,6 +1208,20 @@ class YouTubeExtractor {
                 }
                 return;
             }
+            if (node.has("lockupViewModel") && node["lockupViewModel"].is_obj()) {
+                const Json& lv = node["lockupViewModel"];
+                std::string ctype = lv["contentType"].str();
+                std::string vid = lv["contentId"].str();
+                if (ctype == "LOCKUP_CONTENT_TYPE_VIDEO" && vid.size() == 11) {
+                    bool dup = false;
+                    for (const auto& e : entries) if (e.id == vid) { dup = true; break; }
+                    if (!dup) {
+                        std::string t = lv["metadata"]["lockupMetadataViewModel"]["title"]["content"].str();
+                        entries.push_back({vid, t.empty() ? vid : t, "https://www.youtube.com/watch?v=" + vid, 0.0, "https://i.ytimg.com/vi/" + vid + "/mqdefault.jpg", ""});
+                    }
+                }
+                return;
+            }
             if (cont.empty() && node.has("continuationEndpoint")) {
                 cont = node["continuationEndpoint"]["continuationCommand"]["token"].str();
             }
@@ -1223,13 +1237,44 @@ public:
         Json c = Json::object(); c["clientName"] = "WEB"; c["clientVersion"] = "2.20261029.11.00"; c["hl"] = "en"; c["gl"] = "US";
         Json ctx = Json::object(); ctx["client"] = c;
         body["context"] = ctx; body["query"] = query;
-        auto r = client.fetch("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", "POST", {{"Content-Type", "application/json"}}, body.dump());
-        Json root = Json::parse(r.text());
+        std::map<std::string, std::string> hdrs = {
+            {"Content-Type", "application/json"},
+            {"Origin", "https://www.youtube.com"},
+            {"X-YouTube-Client-Name", "1"},
+            {"X-YouTube-Client-Version", "2.20261029.11.00"},
+        };
         MediaInfo info; info.id = "search"; info.title = "Search: " + query; info.site = "YouTube";
         info.webpage_url = "https://www.youtube.com/results?search_query=" + url_encode(query);
         std::string cont;
-        collect_items(root, info.entries, cont);
-        if (info.entries.empty()) throw std::runtime_error("No YouTube results for '" + query + "'");
+        auto r = client.fetch("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", "POST", hdrs, body.dump());
+        if (r.status == 200) {
+            Json root = Json::parse(r.text());
+            collect_items(root, info.entries, cont);
+        }
+        int fallback_status = 0;
+        if (info.entries.empty()) {
+            auto hr = client.fetch(
+                info.webpage_url,
+                "GET",
+                {{"Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+417"}},
+                "",
+                false
+            );
+            fallback_status = hr.status;
+            if (hr.status == 200) {
+                std::string html = hr.text();
+                Json root = strutil::json_after("var ytInitialData =", html);
+                if (root.is_null()) root = strutil::json_after("ytInitialData =", html);
+                collect_items(root, info.entries, cont);
+            }
+        }
+        if (info.entries.empty()) {
+            if (r.status != 200 && fallback_status != 200) {
+                int code = (r.status > 0) ? r.status : fallback_status;
+                throw std::runtime_error("YouTube search failed (HTTP " + std::to_string(code) + ")");
+            }
+            throw std::runtime_error("No YouTube results for '" + query + "'");
+        }
         return info;
     }
 
@@ -1240,8 +1285,14 @@ public:
             Json c = Json::object(); c["clientName"] = "WEB"; c["clientVersion"] = "2.20261029.11.00"; c["hl"] = "en"; c["gl"] = "US";
             Json ctx = Json::object(); ctx["client"] = c;
             body["context"] = ctx; body[field] = val;
-            auto r = client.fetch("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", "POST", {{"Content-Type", "application/json"}}, body.dump());
-            return Json::parse(r.text());
+            std::map<std::string, std::string> hdrs = {
+                {"Content-Type", "application/json"},
+                {"Origin", "https://www.youtube.com"},
+                {"X-YouTube-Client-Name", "1"},
+                {"X-YouTube-Client-Version", "2.20261029.11.00"},
+            };
+            auto r = client.fetch("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", "POST", hdrs, body.dump());
+            return r.status == 200 ? Json::parse(r.text()) : Json();
         };
         Json root = call_browse("browseId", bid);
         MediaInfo info; info.id = list_id; info.site = "YouTube"; info.webpage_url = raw_url;

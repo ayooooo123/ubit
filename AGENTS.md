@@ -18,10 +18,11 @@
 | `Sources/Engine/SponsorBlock.swift` | Privacy-preserving 4-hex SHA-256 prefix SponsorBlock client, description chapter parser, WebVTT/SRT/XML subtitle parser, and timeline squeezer |
 | `Sources/Engine/Converter.swift` | Native `AVFoundation`/`AudioToolbox` converter (`mov`, `m4a`, `wav`, `aiff`, `flac`), `ImageIO` baseline JPEG cover normalizer, `com.apple.metadata:kMDItemWhereFroms` binary plist `setxattr`, Music/TV AppleScript importer, and optional system `ffmpeg` passthrough (`mp3`, `opus`, `mkv`, `webm`) |
 | `Sources/Engine/DownloadEngine.swift` | Full download pipeline (`FormatSelector`, `sidx` fast section fetch, stale-URL 403/410 re-extraction, muxing, sidecars, `DownloadEventPayload` emission) |
-| `Sources/Extractors/Extractor.swift` | `SiteExtractor` protocol, `ExtractorRegistry` (35 extractors + direct URLs + `ytsearch:`), balanced-JSON/HTML utilities, and `GenericExtractor` (OpenGraph, JSON-LD, `<video>`, inline `.m3u8`/`.mpd`) |
+| `Sources/Extractors/Extractor.swift` | `SiteExtractor` protocol, `ExtractorRegistry` (36 extractors + direct URLs + `ytsearch:`), balanced-JSON/HTML utilities, and `GenericExtractor` (OpenGraph, JSON-LD, `<video>`, inline `.m3u8`/`.mpd`) |
 | `Sources/Extractors/YouTubeExtractor.swift` | Multi-client InnerTube (`IOS` direct-URL fast path + `WEB` captions/playlists/channels/search + `TVHTML5_SIMPLY_EMBEDDED_PLAYER` fallback), `SAPISIDHASH` cookie auth, and `JavaScriptCore` `base.js` cipher solver |
 | `Sources/Extractors/SitesA.swift` | Vimeo (+ showcases), SoundCloud (dynamic `client_id` + sets/artists), Bilibili (BV/av/multi-part), Twitch (GQL live/VOD/clip), Kick, Reddit (`v.redd.it` + embed fallback), X/Twitter (syndication token + `api.vxtwitter.com` fallback) |
-| `Sources/Extractors/SitesB.swift` | Bluesky (ATProto), TikTok, Instagram, Facebook, Threads, Bandcamp, Mixcloud, Dailymotion, Rumble, Odysee, PeerTube, Internet Archive, Streamable, Loom, TED, Imgur, Tumblr, Pinterest, VK, Douyin, Kuaishou, Weibo, Xiaohongshu, GitHub, Mastodon, Coub, 9GAG |
+| `Sources/Extractors/SubstackParser.swift` | Offline Substack URL router, free-post gate, video/audio/transcript parser, by-id parser, and injectable publication archive paginator |
+| `Sources/Extractors/SitesB.swift` | Bluesky (ATProto), TikTok, Instagram, Facebook, Threads, Bandcamp, Mixcloud, Dailymotion, Rumble, Substack, Odysee, PeerTube, Internet Archive, Streamable, Loom, TED, Imgur, Tumblr, Pinterest, VK, Douyin, Kuaishou, Weibo, Xiaohongshu, GitHub, Mastodon, Coub, 9GAG |
 | `Sources/CLI/CLI.swift` | Complete CLI (`get`, `info`, `formats`, `list`, `subs`, `settings`, `sites`, `open`, `browse`, `version`, `--llms`) with NDJSON streaming, ANSI progress bar, and two-stage `SIGINT` handler |
 | `Sources/UI/MainWindow.swift` | Native dark-onyx `AppKit` + `SwiftUI` main window, live link preview card, grayscale-to-vivid progress artwork (`ColorFillArtworkView`), `QLPreviewPanel` Quick Look, Settings window, Menu Bar item |
 | `Sources/UI/BrowserWindow.swift` | `WKWebView` built-in browser (`⌘B`) with document-start `fetch`/`XHR`/media element sniffer across all frames, `WKContentRuleList` adblocker, and automatic cookie export |
@@ -38,6 +39,14 @@
 ## Build & E2E Verification Commands
 
 ```sh
+# Offline Substack parser & extractor fixture tests (Swift + C++)
+swiftc -parse-as-library -target arm64-apple-macos14.0 Sources/Core/Models.swift Sources/Extractors/SubstackParser.swift tests/swift/SubstackParserTests.swift -o /tmp/ubit-substack-swift-test && /tmp/ubit-substack-swift-test tests/fixtures/substack
+c++ -std=c++20 -O0 linux/tests/substack_test.cpp -o /tmp/ubit-substack-cpp-test && /tmp/ubit-substack-cpp-test tests/fixtures/substack
+
+# Offline MPEG-TS demuxer tests (Swift + C++)
+swiftc -parse-as-library -target arm64-apple-macos14.0 Sources/Core/Models.swift Sources/Mux/MP4Box.swift Sources/Mux/TSDemuxer.swift tests/swift/TSDemuxerTests.swift -o /tmp/ubit-ts-swift-test && /tmp/ubit-ts-swift-test
+c++ -std=c++20 -O0 linux/tests/ts_demux_test.cpp -o /tmp/ubit-ts-cpp-test && /tmp/ubit-ts-cpp-test
+
 # Build stripped release app bundle + CLI symlink + .tar.gz archive
 ./build.sh
 

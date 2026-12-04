@@ -1015,6 +1015,813 @@ struct RumbleExtractor {
     }
 };
 
+// MARK: - Substack (free video/audio posts, by-id, publication archive listing)
+
+struct SubstackExtractor {
+    static constexpr const char* kUnsupportedURLMessage =
+        "Unsupported Substack URL. Supported forms are post URLs (https://<sub>.substack.com/p/<slug>) and publication listings (https://<sub>.substack.com/archive).";
+    static constexpr const char* kNoMediaPostMessage =
+        "This Substack post has no video or audio.";
+    static constexpr const char* kNoMediaPublicationMessage =
+        "This Substack publication has no free video or audio posts.";
+    static constexpr const char* kInvalidPostJSONMessage =
+        "Could not parse Substack post JSON.";
+    static constexpr const char* kInvalidByIDJSONMessage =
+        "Could not parse Substack by-id response.";
+    static constexpr const char* kInvalidArchiveJSONMessage =
+        "Could not parse Substack archive JSON.";
+
+    enum class RouteKind { None, Post, ByID, Publication, Unsupported };
+
+    struct Route {
+        RouteKind kind = RouteKind::None;
+        std::string subdomain;
+        std::string slug;
+        std::string id;
+        std::string error;
+    };
+
+    struct ParsedPost {
+        MediaInfo info;
+        std::string hls_url;
+        std::string mp4_url;
+    };
+
+    enum class PostStatus { Media, SubscribersOnly, NoMedia, Invalid };
+
+    struct PostResult {
+        PostStatus status = PostStatus::Invalid;
+        ParsedPost parsed;
+        std::string audience;
+        std::string error;
+    };
+
+    struct ByIDResult {
+        bool ok = false;
+        std::string subdomain;
+        PostResult post;
+        std::string error;
+    };
+
+    enum class FinalizeStatus { Ok, Unsupported, Error };
+
+    struct FinalizeResult {
+        FinalizeStatus status = FinalizeStatus::Error;
+        MediaInfo info;
+        std::string error;
+    };
+
+    static std::string subscribers_only_message(const std::string& audience) {
+        std::string shown = audience.empty() ? "unknown" : audience;
+        return "This Substack post is for subscribers only (audience: " + shown + "). uBit downloads free posts only.";
+    }
+
+    static std::string page_limit_message(int max_pages) {
+        return "Substack archive listing stopped after " + std::to_string(max_pages) + " pages.";
+    }
+
+    static bool is_substack_host(const std::string& raw_url) {
+        std::string host = strutil::to_lower(ParsedURL::parse(raw_url).host);
+        if (host == "substack.com") return true;
+        static const std::string kSuffix = ".substack.com";
+        return host.size() > kSuffix.size() &&
+               host.compare(host.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+    }
+
+    static bool is_valid_subdomain(const std::string& raw) {
+        std::string s = strutil::to_lower(raw);
+        if (s.empty() || s.size() > 63) return false;
+        if (s == "www" || s == "api" || s == "open") return false;
+        auto is_alnum_lower = [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        };
+        if (!is_alnum_lower((unsigned char)s.front()) || !is_alnum_lower((unsigned char)s.back())) {
+            return false;
+        }
+        for (unsigned char c : s) {
+            if (!(is_alnum_lower(c) || c == '-')) return false;
+        }
+        return true;
+    }
+
+    static bool is_valid_slug(const std::string& raw) {
+        if (raw.empty() || raw.size() > 255) return false;
+        for (unsigned char c : raw) {
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    static bool is_free_post(const Json& post) {
+        if (!post.is_obj()) return false;
+        auto aud_it = post.o.find("audience");
+        if (aud_it == post.o.end() || !aud_it->second.is_str()) return false;
+        if (strutil::trim(aud_it->second.s) != "everyone") return false;
+        auto it = post.o.find("free_unlock_required");
+        if (it == post.o.end() || it->second.is_null()) return true;
+        if (it->second.is_bool()) return !it->second.b;
+        return false;
+    }
+
+    struct CompleteJsonScanner {
+        const std::string& s;
+        size_t i = 0;
+
+        void skip_ws() {
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+                ++i;
+            }
+        }
+
+        bool scan_string() {
+            if (i >= s.size() || s[i] != '"') return false;
+            ++i;
+            while (i < s.size()) {
+                unsigned char c = (unsigned char)s[i++];
+                if (c == '"') return true;
+                if (c < 0x20) return false;
+                if (c == '\\') {
+                    if (i >= s.size()) return false;
+                    char e = s[i++];
+                    if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                        continue;
+                    }
+                    if (e == 'u') {
+                        if (i + 4 > s.size()) return false;
+                        for (int k = 0; k < 4; ++k) {
+                            if (!std::isxdigit((unsigned char)s[i++])) return false;
+                        }
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        bool scan_number() {
+            if (i < s.size() && s[i] == '-') ++i;
+            if (i >= s.size()) return false;
+            if (s[i] == '0') {
+                ++i;
+            } else if (s[i] >= '1' && s[i] <= '9') {
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            } else {
+                return false;
+            }
+            if (i < s.size() && s[i] == '.') {
+                ++i;
+                if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            }
+            if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+                ++i;
+                if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+                if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            }
+            return true;
+        }
+
+        bool scan_value(int depth) {
+            if (depth > 512) return false;
+            skip_ws();
+            if (i >= s.size()) return false;
+            char c = s[i];
+            if (c == '"') return scan_string();
+            if (c == '{') {
+                ++i;
+                skip_ws();
+                if (i >= s.size()) return false;
+                if (s[i] == '}') { ++i; return true; }
+                while (true) {
+                    if (!scan_string()) return false;
+                    skip_ws();
+                    if (i >= s.size() || s[i] != ':') return false;
+                    ++i;
+                    if (!scan_value(depth + 1)) return false;
+                    skip_ws();
+                    if (i >= s.size()) return false;
+                    if (s[i] == ',') { ++i; skip_ws(); continue; }
+                    if (s[i] == '}') { ++i; return true; }
+                    return false;
+                }
+            }
+            if (c == '[') {
+                ++i;
+                skip_ws();
+                if (i >= s.size()) return false;
+                if (s[i] == ']') { ++i; return true; }
+                while (true) {
+                    if (!scan_value(depth + 1)) return false;
+                    skip_ws();
+                    if (i >= s.size()) return false;
+                    if (s[i] == ',') { ++i; skip_ws(); continue; }
+                    if (s[i] == ']') { ++i; return true; }
+                    return false;
+                }
+            }
+            if (c == 't') {
+                if (s.compare(i, 4, "true") != 0) return false;
+                i += 4;
+                return true;
+            }
+            if (c == 'f') {
+                if (s.compare(i, 5, "false") != 0) return false;
+                i += 5;
+                return true;
+            }
+            if (c == 'n') {
+                if (s.compare(i, 4, "null") != 0) return false;
+                i += 4;
+                return true;
+            }
+            if (c == '-' || (c >= '0' && c <= '9')) return scan_number();
+            return false;
+        }
+    };
+
+    static bool is_complete_json(const std::string& raw) {
+        CompleteJsonScanner sc{raw, 0};
+        if (!sc.scan_value(0)) return false;
+        sc.skip_ws();
+        return sc.i == raw.size();
+    }
+
+    static Json parse_complete_json(const std::string& raw, const char* err_msg) {
+        if (!is_complete_json(raw)) {
+            throw std::runtime_error(err_msg);
+        }
+        return Json::parse(raw);
+    }
+
+    static std::string origin_for(const std::string& subdomain) {
+        return "https://" + strutil::to_lower(subdomain) + ".substack.com";
+    }
+
+    static std::string post_api_url(const std::string& subdomain, const std::string& slug) {
+        return origin_for(subdomain) + "/api/v1/posts/" + slug;
+    }
+
+    static std::string by_id_api_url(const std::string& id) {
+        return "https://substack.com/api/v1/posts/by-id/" + id;
+    }
+
+    static std::string archive_page_url(const std::string& subdomain, const std::string& cursor = "") {
+        std::string base = origin_for(subdomain) + "/api/v1/archive?sort=new&limit=25";
+        if (!cursor.empty()) base += "&cursor=" + url_encode(cursor);
+        return base;
+    }
+
+    static std::string parse_post_id_segment(const std::string& seg) {
+        if (seg.size() <= 2 || seg.rfind("p-", 0) != 0) return "";
+        for (size_t i = 2; i < seg.size(); ++i) {
+            if (!std::isdigit((unsigned char)seg[i])) return "";
+        }
+        return seg.substr(2);
+    }
+
+    static std::vector<std::string> split_path_segments(const std::string& path) {
+        std::vector<std::string> segs;
+        size_t pos = 0;
+        while (pos < path.size()) {
+            while (pos < path.size() && path[pos] == '/') ++pos;
+            if (pos >= path.size()) break;
+            size_t end = path.find('/', pos);
+            if (end == std::string::npos) {
+                segs.push_back(path.substr(pos));
+                break;
+            }
+            segs.push_back(path.substr(pos, end - pos));
+            pos = end + 1;
+        }
+        return segs;
+    }
+
+    static Route route(const ParsedURL& u) {
+        std::string host = strutil::to_lower(u.host);
+        if (host.empty() || host == "api.substack.com") return {};
+        auto segs = split_path_segments(u.path);
+
+        if (host == "substack.com" || host == "www.substack.com") {
+            if (segs.size() >= 2 && segs[0].size() > 1 && segs[0][0] == '@') {
+                std::string id = parse_post_id_segment(segs[1]);
+                if (!id.empty()) return {RouteKind::ByID, "", "", id, ""};
+            }
+            if (segs.size() >= 3 && strutil::to_lower(segs[0]) == "home" && strutil::to_lower(segs[1]) == "post") {
+                std::string id = parse_post_id_segment(segs[2]);
+                if (!id.empty()) return {RouteKind::ByID, "", "", id, ""};
+            }
+            return {};
+        }
+
+        if (host == "open.substack.com") {
+            if (segs.size() >= 3 && strutil::to_lower(segs[0]) == "pub" && strutil::to_lower(segs[2]) == "p") {
+                std::string sub = strutil::to_lower(segs[1]);
+                if (segs.size() >= 4 && is_valid_subdomain(sub) && is_valid_slug(segs[3])) {
+                    return {RouteKind::Post, sub, segs[3], "", ""};
+                }
+                return {RouteKind::Unsupported, "", "", "", kUnsupportedURLMessage};
+            }
+            return {};
+        }
+
+        static const std::string kSuffix = ".substack.com";
+        if (host.size() <= kSuffix.size() ||
+            host.compare(host.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
+            return {};
+        }
+        std::string sub = host.substr(0, host.size() - kSuffix.size());
+        if (!is_valid_subdomain(sub)) {
+            return {RouteKind::Unsupported, "", "", "", kUnsupportedURLMessage};
+        }
+
+        if (segs.empty()) {
+            return {RouteKind::Publication, sub, "", "", ""};
+        }
+        if (segs.size() == 1) {
+            std::string first = strutil::to_lower(segs[0]);
+            if (first == "archive" || first == "podcast") {
+                return {RouteKind::Publication, sub, "", "", ""};
+            }
+        }
+        if (segs.size() >= 2 && strutil::to_lower(segs[0]) == "p") {
+            if (is_valid_slug(segs[1])) {
+                return {RouteKind::Post, sub, segs[1], "", ""};
+            }
+            return {RouteKind::Unsupported, sub, "", "", kUnsupportedURLMessage};
+        }
+        return {RouteKind::Unsupported, sub, "", "", kUnsupportedURLMessage};
+    }
+
+    static bool matches(const ParsedURL& u) {
+        return route(u).kind != RouteKind::None;
+    }
+
+    static std::string ready_video_id(const Json& post) {
+        const Json& vu = post["videoUpload"];
+        std::string vid;
+        if (vu.is_obj() && vu["id"].is_str() && !vu["id"].s.empty()) {
+            vid = vu["id"].s;
+        } else if (post["video_upload_id"].is_str() && !post["video_upload_id"].s.empty()) {
+            vid = post["video_upload_id"].s;
+        }
+        if (vid.empty()) return "";
+        if (vu.is_obj() && vu["state"].is_str() && !vu["state"].s.empty() && vu["state"].s != "transcoded") {
+            return "";
+        }
+        return vid;
+    }
+
+    static std::string first_byline_name(const Json& post) {
+        const Json& bl = post["publishedBylines"];
+        if (!bl.is_arr()) return "";
+        for (const auto& b : bl.a) {
+            if (b.is_obj() && b["name"].is_str()) {
+                std::string n = strutil::trim(b["name"].s);
+                if (!n.empty()) return n;
+            }
+        }
+        return "";
+    }
+
+    static std::string upload_date_from_post(const Json& post) {
+        if (!post["post_date"].is_str()) return "";
+        std::string pd = strutil::trim(post["post_date"].s);
+        return pd.size() >= 10 ? pd.substr(0, 10) : "";
+    }
+
+    static std::vector<SubtitleTrack> extract_subtitles(const Json& post) {
+        const Json& vu = post["videoUpload"];
+        const Json& pu = post["podcastUpload"];
+        const Json* candidates[3] = {
+            vu.is_obj() ? &vu["transcription"] : nullptr,
+            pu.is_obj() ? &pu["transcription"] : nullptr,
+            (vu.is_obj() && vu["extractedAudio"].is_obj()) ? &vu["extractedAudio"]["transcription"] : nullptr
+        };
+        for (const Json* tr : candidates) {
+            if (!tr || !tr->is_obj()) continue;
+            const Json& sc = (*tr)["signed_captions"];
+            if (!sc.is_arr() || sc.a.empty()) continue;
+            std::vector<SubtitleTrack> tracks;
+            std::set<std::string> seen_langs;
+            for (const auto& cap : sc.a) {
+                if (!cap.is_obj()) continue;
+                std::string lang = cap["language"].is_str() ? strutil::trim(cap["language"].s) : "";
+                std::string url = cap["url"].is_str() ? cap["url"].s : "";
+                if (lang.empty() || url.empty()) continue;
+                if (seen_langs.insert(lang).second) {
+                    SubtitleTrack st;
+                    st.lang = lang;
+                    st.name = "Substack transcript (" + lang + ")";
+                    st.url = url;
+                    st.ext = "vtt";
+                    st.is_auto = true;
+                    tracks.push_back(std::move(st));
+                }
+            }
+            if (!tracks.empty()) return tracks;
+        }
+        return {};
+    }
+
+    static PostResult parse_post(const std::string& raw, const std::string& origin, const std::string& fallback_slug = "") {
+        Json post = parse_complete_json(raw, kInvalidPostJSONMessage);
+        return parse_post(post, origin, fallback_slug);
+    }
+
+    static PostResult parse_post(const Json& post, const std::string& origin, const std::string& fallback_slug = "") {
+        PostResult res;
+        if (!post.is_obj()) {
+            res.status = PostStatus::Invalid;
+            res.error = kInvalidPostJSONMessage;
+            return res;
+        }
+
+        // 1. Free gate first: fail-closed check.
+        if (!is_free_post(post)) {
+            std::string audience = post["audience"].is_str() ? strutil::trim(post["audience"].s) : "";
+            res.status = PostStatus::SubscribersOnly;
+            res.audience = audience.empty() ? "unknown" : audience;
+            return res;
+        }
+
+        const Json& vu = post["videoUpload"];
+        std::vector<MediaFormat> formats;
+        std::string hls_url;
+        std::string mp4_url;
+
+        // 2. Video
+        std::string vid = ready_video_id(post);
+        if (!vid.empty()) {
+            hls_url = origin + "/api/v1/video/upload/" + vid + "/src?type=hls";
+            mp4_url = origin + "/api/v1/video/upload/" + vid + "/src?type=mp4";
+        }
+
+        // 3. Audio
+        std::string podcast_url = post["podcast_url"].is_str() ? post["podcast_url"].s : "";
+        if (!podcast_url.empty()) {
+            MediaFormat mp3;
+            mp3.id = "mp3";
+            mp3.url = podcast_url;
+            mp3.ext = "mp3";
+            mp3.proto = "http";
+            mp3.vcodec = "none";
+            mp3.acodec = "mp3";
+            formats.push_back(std::move(mp3));
+        }
+
+        // 5. Neither video nor audio
+        if (formats.empty() && hls_url.empty() && mp4_url.empty()) {
+            res.status = PostStatus::NoMedia;
+            return res;
+        }
+
+        // 6 & 7. Subtitles & metadata
+        std::string slug = (post["slug"].is_str() && !post["slug"].s.empty()) ? post["slug"].s : fallback_slug;
+        std::string id = post.has("id") ? strutil::trim(post["id"].str()) : "";
+        if (id.empty()) id = slug.empty() ? "substack" : slug;
+        std::string title = post["title"].is_str() ? strutil::trim(post["title"].s) : "";
+        if (title.empty()) title = slug.empty() ? id : slug;
+        std::string webpage = (post["canonical_url"].is_str() && !post["canonical_url"].s.empty())
+            ? post["canonical_url"].s
+            : (slug.empty() ? origin : (origin + "/p/" + slug));
+        std::string sub_txt = post["subtitle"].is_str() ? strutil::trim(post["subtitle"].s) : "";
+        std::string desc_txt = post["description"].is_str() ? strutil::trim(post["description"].s) : "";
+        double dur = 0.0;
+        if (vu.is_obj() && vu["duration"].dbl() > 0.0) dur = vu["duration"].dbl();
+        else if (post["podcast_duration"].dbl() > 0.0) dur = post["podcast_duration"].dbl();
+        std::string thumb = (post["cover_image"].is_str() && !post["cover_image"].s.empty())
+            ? post["cover_image"].s
+            : (post["podcast_episode_image_url"].is_str() ? post["podcast_episode_image_url"].s : "");
+
+        MediaInfo info;
+        info.id = id;
+        info.title = title;
+        info.site = "Substack";
+        info.webpage_url = webpage;
+        info.author = first_byline_name(post);
+        info.upload_date = upload_date_from_post(post);
+        info.description = !sub_txt.empty() ? sub_txt : desc_txt;
+        info.duration = dur;
+        info.thumbnail = thumb;
+        info.formats = std::move(formats);
+        info.subtitles = extract_subtitles(post);
+
+        res.status = PostStatus::Media;
+        res.parsed.info = std::move(info);
+        res.parsed.hls_url = std::move(hls_url);
+        res.parsed.mp4_url = std::move(mp4_url);
+        return res;
+    }
+
+    static ByIDResult parse_by_id(const std::string& raw) {
+        Json root = parse_complete_json(raw, kInvalidByIDJSONMessage);
+        return parse_by_id(root);
+    }
+
+    static ByIDResult parse_by_id(const Json& root) {
+        ByIDResult out;
+        if (!root.is_obj() || !root["post"].is_obj()) {
+            out.error = kInvalidByIDJSONMessage;
+            return out;
+        }
+        const Json& post = root["post"];
+        std::string sub;
+        std::string raw_pub_sub;
+        if (root["publication"].is_obj() && root["publication"]["subdomain"].is_str()) {
+            raw_pub_sub = strutil::trim(root["publication"]["subdomain"].s);
+        }
+        if (!raw_pub_sub.empty()) {
+            std::string cand = strutil::to_lower(raw_pub_sub);
+            if (!is_valid_subdomain(cand)) {
+                out.error = "Substack by-id response has invalid publication subdomain.";
+                return out;
+            }
+            sub = cand;
+        } else if (post["canonical_url"].is_str() && !post["canonical_url"].s.empty()) {
+            ParsedURL cu = ParsedURL::parse(post["canonical_url"].s);
+            std::string h = strutil::to_lower(cu.host);
+            static const std::string kSuffix = ".substack.com";
+            if (h.size() > kSuffix.size() && h.compare(h.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
+                std::string cand = h.substr(0, h.size() - kSuffix.size());
+                if (is_valid_subdomain(cand)) {
+                    sub = cand;
+                }
+            }
+        }
+        if (sub.empty()) {
+            out.error = "Substack by-id response is missing publication subdomain.";
+            return out;
+        }
+        out.ok = true;
+        out.subdomain = sub;
+        out.post = parse_post(post, origin_for(sub));
+        return out;
+    }
+
+    static FinalizeResult finalize_post(
+        PostResult res,
+        const std::function<std::string(const std::string&)>& resolve,
+        const std::function<std::vector<MediaFormat>(const std::string&)>& hls_formats
+    ) {
+        if (res.status == PostStatus::SubscribersOnly) {
+            return {FinalizeStatus::Unsupported, {}, subscribers_only_message(res.audience)};
+        }
+        if (res.status == PostStatus::NoMedia) {
+            return {FinalizeStatus::Error, {}, kNoMediaPostMessage};
+        }
+        if (res.status != PostStatus::Media) {
+            return {FinalizeStatus::Error, {}, res.error.empty() ? "Invalid Substack post." : res.error};
+        }
+
+        std::vector<MediaFormat> final_formats;
+        std::string last_error;
+        bool got_hls = false;
+
+        if (!res.parsed.hls_url.empty()) {
+            try {
+                std::string resolved_hls = resolve(res.parsed.hls_url);
+                if (!resolved_hls.empty()) {
+                    auto hf = hls_formats(resolved_hls);
+                    if (!hf.empty()) {
+                        for (auto& f : hf) final_formats.push_back(std::move(f));
+                        got_hls = true;
+                    }
+                }
+            } catch (const std::exception& e) {
+                last_error = e.what();
+            } catch (...) {
+                last_error = "Failed to resolve HLS stream.";
+            }
+        }
+
+        if (!got_hls && !res.parsed.mp4_url.empty()) {
+            try {
+                std::string resolved_mp4 = resolve(res.parsed.mp4_url);
+                if (!resolved_mp4.empty()) {
+                    MediaFormat mp4;
+                    mp4.id = "mp4";
+                    mp4.url = std::move(resolved_mp4);
+                    mp4.ext = "mp4";
+                    mp4.proto = "http";
+                    mp4.vcodec = "avc1";
+                    mp4.acodec = "mp4a";
+                    final_formats.push_back(std::move(mp4));
+                }
+            } catch (const std::exception& e) {
+                last_error = e.what();
+            } catch (...) {
+                last_error = "Failed to resolve MP4 stream.";
+            }
+        }
+
+        for (auto& f : res.parsed.info.formats) {
+            try {
+                std::string resolved_url = resolve(f.url);
+                if (!resolved_url.empty()) {
+                    f.url = std::move(resolved_url);
+                    final_formats.push_back(std::move(f));
+                }
+            } catch (const std::exception& e) {
+                last_error = e.what();
+            } catch (...) {
+                last_error = "Failed to resolve media stream.";
+            }
+        }
+
+        if (final_formats.empty()) {
+            return {FinalizeStatus::Error, {}, last_error.empty() ? std::string(kNoMediaPostMessage) : last_error};
+        }
+
+        res.parsed.info.formats = std::move(final_formats);
+        return {FinalizeStatus::Ok, std::move(res.parsed.info), ""};
+    }
+
+    static MediaInfo list_publication(
+        const std::string& subdomain,
+        const std::function<std::string(const std::string&)>& fetch_page,
+        const std::function<void()>& delay,
+        int max_pages = 2000
+    ) {
+        if (max_pages <= 0) {
+            throw std::runtime_error(page_limit_message(max_pages));
+        }
+        std::string sub = strutil::to_lower(subdomain);
+        std::string base_origin = origin_for(sub);
+        std::vector<PlaylistEntry> entries;
+        std::set<std::string> seen_ids;
+        std::set<std::string> seen_cursors;
+        std::string cursor;
+        int page_index = 0;
+
+        while (true) {
+            if (page_index > 0 && delay) delay();
+            std::string page_url = archive_page_url(sub, cursor);
+            std::string raw = fetch_page(page_url);
+            Json root = parse_complete_json(raw, kInvalidArchiveJSONMessage);
+
+            const std::vector<Json>* posts_ptr = nullptr;
+            std::string next_cursor;
+            if (root.is_arr()) {
+                posts_ptr = &root.a;
+            } else if (root.is_obj()) {
+                if (!root["posts"].is_arr()) {
+                    throw std::runtime_error("Substack archive response missing posts array.");
+                }
+                posts_ptr = &root["posts"].a;
+                if (root["nextCursor"].is_str()) next_cursor = root["nextCursor"].s;
+            } else {
+                throw std::runtime_error("Unexpected Substack archive JSON format.");
+            }
+
+            if (posts_ptr->empty()) break;
+
+            for (const auto& post : *posts_ptr) {
+                if (!is_free_post(post)) continue;
+
+                bool has_video = !ready_video_id(post).empty();
+                bool has_audio = post["podcast_url"].is_str() && !post["podcast_url"].s.empty();
+                if (!has_video && !has_audio) continue;
+
+                std::string slug = post["slug"].is_str() ? post["slug"].s : "";
+                if (!is_valid_slug(slug)) continue;
+
+                std::string id = post.has("id") ? strutil::trim(post["id"].str()) : "";
+                if (id.empty()) id = slug;
+                if (!seen_ids.insert(id).second) continue;
+
+                std::string title = post["title"].is_str() ? strutil::trim(post["title"].s) : "";
+                if (title.empty()) title = slug;
+                const Json& vu = post["videoUpload"];
+                double dur = 0.0;
+                if (vu.is_obj() && vu["duration"].dbl() > 0.0) dur = vu["duration"].dbl();
+                else if (post["podcast_duration"].dbl() > 0.0) dur = post["podcast_duration"].dbl();
+                std::string thumb = (post["cover_image"].is_str() && !post["cover_image"].s.empty())
+                    ? post["cover_image"].s
+                    : (post["podcast_episode_image_url"].is_str() ? post["podcast_episode_image_url"].s : "");
+
+                PlaylistEntry en;
+                en.id = id;
+                en.title = title;
+                en.url = base_origin + "/p/" + slug;
+                en.duration = dur;
+                en.thumbnail = thumb;
+                en.author = first_byline_name(post);
+                en.upload_date = upload_date_from_post(post);
+                entries.push_back(std::move(en));
+            }
+
+            ++page_index;
+            if (next_cursor.empty()) break;
+            if (!seen_cursors.insert(next_cursor).second) break;
+            if (page_index >= max_pages) {
+                throw std::runtime_error(page_limit_message(max_pages));
+            }
+            cursor = next_cursor;
+        }
+
+        if (entries.empty()) {
+            throw std::runtime_error(kNoMediaPublicationMessage);
+        }
+
+        MediaInfo info;
+        info.id = sub;
+        info.title = sub;
+        info.site = "Substack";
+        info.webpage_url = base_origin + "/archive";
+        info.author = entries.front().author;
+        info.entries = std::move(entries);
+        return info;
+    }
+
+    static void pace_substack_request(const std::string& raw_url) {
+        if (!is_substack_host(raw_url)) return;
+        using clock = std::chrono::steady_clock;
+        static std::mutex mu;
+        static clock::time_point next_slot{};
+        static bool initialized = false;
+
+        clock::time_point slot;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto now = clock::now();
+            if (!initialized || now >= next_slot) {
+                slot = now;
+                initialized = true;
+            } else {
+                slot = next_slot;
+            }
+            next_slot = slot + std::chrono::seconds(1);
+        }
+        auto now = clock::now();
+        if (slot > now) {
+            std::this_thread::sleep_until(slot);
+        }
+    }
+
+    static std::string fetch_json_no_cookies(const HTTPClient& client, const std::string& url) {
+        pace_substack_request(url);
+        auto r = client.fetch(url, "GET", {}, "", false);
+        if (r.status < 200 || r.status >= 300) {
+            throw std::runtime_error(r.status < 0
+                ? ("No response from " + ParsedURL::parse(url).host)
+                : ("HTTP " + std::to_string(r.status) + " fetching " + url));
+        }
+        return r.text();
+    }
+
+    static std::string resolve_head_url(const HTTPClient& client, const std::string& url) {
+        pace_substack_request(url);
+        auto r = client.fetch(url, "HEAD", {}, "", false);
+        if ((r.status == 200 || r.status == 206) && !r.final_url.empty()) {
+            return r.final_url;
+        }
+        throw std::runtime_error(r.status < 0
+            ? ("No response resolving " + url)
+            : ("HTTP " + std::to_string(r.status) + " resolving " + url));
+    }
+
+    static MediaInfo finalize_post(PostResult res, const HTTPClient& client) {
+        FinalizeResult fin = finalize_post(
+            std::move(res),
+            [&](const std::string& raw_url) { return resolve_head_url(client, raw_url); },
+            [&](const std::string& resolved_hls) { return HLSEngine::extract_formats(client, resolved_hls); }
+        );
+        if (fin.status != FinalizeStatus::Ok) {
+            throw std::runtime_error(fin.error.empty() ? std::string(kNoMediaPostMessage) : fin.error);
+        }
+        return fin.info;
+    }
+
+    static MediaInfo extract(const ParsedURL& u, const std::string& /*raw_url*/, const HTTPClient& client) {
+        Route rt = route(u);
+        if (rt.kind == RouteKind::None) {
+            throw std::runtime_error(kUnsupportedURLMessage);
+        }
+        if (rt.kind == RouteKind::Unsupported) {
+            throw std::runtime_error(rt.error);
+        }
+        if (rt.kind == RouteKind::Publication) {
+            return list_publication(
+                rt.subdomain,
+                [&](const std::string& page_url) { return fetch_json_no_cookies(client, page_url); },
+                []() {}
+            );
+        }
+        if (rt.kind == RouteKind::Post) {
+            std::string api_url = post_api_url(rt.subdomain, rt.slug);
+            return finalize_post(parse_post(fetch_json_no_cookies(client, api_url), origin_for(rt.subdomain), rt.slug), client);
+        }
+        std::string api_url = by_id_api_url(rt.id);
+        ByIDResult br = parse_by_id(fetch_json_no_cookies(client, api_url));
+        if (!br.ok) throw std::runtime_error(br.error);
+        return finalize_post(std::move(br.post), client);
+    }
+};
+
 // MARK: - Generic HTML5 / OpenGraph / JSON-LD / HLS / MP4 Extractor
 
 struct GenericExtractor {
@@ -1532,7 +2339,7 @@ public:
     }
 };
 
-// MARK: - Unified 35-Site Extractor Registry
+// MARK: - Unified 36-Site Extractor Registry
 
 class ExtractorRegistry {
 public:
@@ -1541,8 +2348,8 @@ public:
             "9GAG", "Bandcamp", "Bilibili", "Bluesky", "Coub", "Dailymotion", "Douyin",
             "Facebook", "GitHub", "Imgur", "Instagram", "Internet Archive", "Kick",
             "Kuaishou", "Loom", "Mastodon", "Mixcloud", "Odysee", "PeerTube", "Pinterest",
-            "Reddit", "Rumble", "SoundCloud", "Streamable", "TED", "Threads", "TikTok",
-            "Tumblr", "Twitch", "VK", "Vimeo", "Weibo", "X", "Xiaohongshu", "YouTube"
+            "Reddit", "Rumble", "SoundCloud", "Streamable", "Substack", "TED", "Threads",
+            "TikTok", "Tumblr", "Twitch", "VK", "Vimeo", "Weibo", "X", "Xiaohongshu", "YouTube"
         };
     }
 
@@ -1866,6 +2673,9 @@ public:
         }
 
         // All remaining named sites route through specialized headers + GenericExtractor
+        if (SubstackExtractor::matches(u)) {
+            return SubstackExtractor::extract(u, in, client);
+        }
         if (strutil::host_matches(u, {"rumble.com"})) {
             return RumbleExtractor::extract(u, in, client);
         }

@@ -280,9 +280,17 @@ struct ParsedURL {
             u.scheme = "https";
         }
         u.port = (u.scheme == "https") ? 443 : 80;
-        auto slash = raw.find('/', host_start);
-        std::string authority = (slash == std::string::npos) ? raw.substr(host_start) : raw.substr(host_start, slash - host_start);
-        u.path_and_query = (slash == std::string::npos) ? "/" : raw.substr(slash);
+        auto auth_end = raw.find_first_of("/?#", host_start);
+        std::string authority = (auth_end == std::string::npos)
+            ? raw.substr(host_start)
+            : raw.substr(host_start, auth_end - host_start);
+        if (auth_end == std::string::npos || raw[auth_end] == '#') {
+            u.path_and_query = "/";
+        } else if (raw[auth_end] == '?') {
+            u.path_and_query = "/" + raw.substr(auth_end);
+        } else {
+            u.path_and_query = raw.substr(auth_end);
+        }
         auto hash = u.path_and_query.find('#');
         if (hash != std::string::npos) u.path_and_query.resize(hash);
         if (u.path_and_query.empty()) u.path_and_query = "/";
@@ -293,6 +301,7 @@ struct ParsedURL {
         } else {
             u.path = u.path_and_query.substr(0, qpos);
             u.query = u.path_and_query.substr(qpos + 1);
+            if (u.path.empty()) u.path = "/";
         }
 
         auto at = authority.rfind('@');

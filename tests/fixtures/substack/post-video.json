@@ -1,0 +1,78 @@
+{
+  "id": 227724282,
+  "slug": "material-one-and-material-two",
+  "title": "Material One and Material Two",
+  "subtitle": "The Devil is in the details. ",
+  "description": "The Devil is in the details.",
+  "type": "podcast",
+  "audience": "everyone",
+  "free_unlock_required": false,
+  "post_date": "2026-12-03T19:35:41.766Z",
+  "canonical_url": "https://clifhigh.substack.com/p/material-one-and-material-two",
+  "cover_image": "https://substack-video.s3.amazonaws.com/video_upload/post/227724282/cfe32146-f46f-45b6-8179-8d555acf9ff7/transcoded-00001.png",
+  "podcast_url": "https://api.substack.com/api/v1/audio/upload/fbcc840d-5975-451d-9d45-d891ded2a5f7/src",
+  "podcast_duration": 65.38449,
+  "podcast_episode_image_url": "https://bucketeer-e05bbc84-baa3-437e-9518-adb32be77984.s3.amazonaws.com/public/images/06933ab5-3483-4055-9428-7ddcbb6022a4_3000x3000.png",
+  "video_upload_id": "cfe32146-f46f-45b6-8179-8d555acf9ff7",
+  "videoUpload": {
+    "id": "cfe32146-f46f-45b6-8179-8d555acf9ff7",
+    "name": "materialone.mp4",
+    "state": "transcoded",
+    "duration": 65.39867,
+    "width": 1920,
+    "height": 1080,
+    "media_type": "video",
+    "is_mux": true,
+    "transcription": null,
+    "extractedAudio": {
+      "id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+      "name": null,
+      "state": "transcoded",
+      "duration": 65.38449,
+      "width": null,
+      "height": null,
+      "media_type": "audio",
+      "is_mux": null,
+      "transcription": {
+        "media_upload_id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+        "status": "transcribed",
+        "language": "en",
+        "signed_captions": [
+          {
+            "language": "en",
+            "url": "https://substackcdn.com/video_upload/post/227724282/fbcc840d-5975-451d-9d45-d891ded2a5f7/1796326479/en.vtt?Expires=1797019745&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+            "original": true
+          }
+        ]
+      }
+    }
+  },
+  "podcastUpload": {
+    "id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+    "name": null,
+    "state": "transcoded",
+    "duration": 65.38449,
+    "width": null,
+    "height": null,
+    "media_type": "audio",
+    "is_mux": null,
+    "transcription": {
+      "media_upload_id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+      "status": "transcribed",
+      "language": "en",
+      "signed_captions": [
+        {
+          "language": "en",
+          "url": "https://substackcdn.com/video_upload/post/227724282/fbcc840d-5975-451d-9d45-d891ded2a5f7/1796326479/en.vtt?Expires=1797019745&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+          "original": true
+        }
+      ]
+    }
+  },
+  "publishedBylines": [
+    {
+      "name": "clif high",
+      "handle": "clifhigh"
+    }
+  ]
+}

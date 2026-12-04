@@ -43,6 +43,10 @@
 swiftc -parse-as-library -target arm64-apple-macos14.0 Sources/Core/Models.swift Sources/Extractors/SubstackParser.swift tests/swift/SubstackParserTests.swift -o /tmp/ubit-substack-swift-test && /tmp/ubit-substack-swift-test tests/fixtures/substack
 c++ -std=c++20 -O0 linux/tests/substack_test.cpp -o /tmp/ubit-substack-cpp-test && /tmp/ubit-substack-cpp-test tests/fixtures/substack
 
+# Offline MPEG-TS demuxer tests (Swift + C++)
+swiftc -parse-as-library -target arm64-apple-macos14.0 Sources/Core/Models.swift Sources/Mux/MP4Box.swift Sources/Mux/TSDemuxer.swift tests/swift/TSDemuxerTests.swift -o /tmp/ubit-ts-swift-test && /tmp/ubit-ts-swift-test
+c++ -std=c++20 -O0 linux/tests/ts_demux_test.cpp -o /tmp/ubit-ts-cpp-test && /tmp/ubit-ts-cpp-test
+
 # Build stripped release app bundle + CLI symlink + .tar.gz archive
 ./build.sh
 

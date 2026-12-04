@@ -1628,7 +1628,130 @@ public:
 // MARK: - Pure C++ 188-Byte MPEG-TS (H.264 Annex-B + ADTS AAC) -> MP4Track Demuxer
 
 class TSDemuxer {
-    struct AU { int64_t pts = 0, dts = 0; std::vector<uint8_t> es; };
+    struct VideoPESMark {
+        size_t es_offset = 0;
+        int64_t pts = 0;
+        int64_t dts = 0;
+        bool has_pts = false;
+    };
+    struct NALURange {
+        size_t start = 0;
+        size_t end = 0;
+    };
+    struct AccessUnitRange {
+        size_t nal_start = 0;
+        size_t nal_end = 0;
+        int64_t pts = 0;
+        int64_t dts = 0;
+    };
+
+    static std::pair<uint16_t, uint16_t> parse_h264_sps_dimensions(const std::vector<uint8_t>& sps) {
+        if (sps.size() < 5) return {1920, 1080};
+        std::vector<uint8_t> rbsp;
+        rbsp.reserve(sps.size() - 1);
+        for (size_t i = 1; i < sps.size(); ) {
+            if (i + 2 < sps.size() && sps[i] == 0 && sps[i + 1] == 0 && sps[i + 2] == 3) {
+                rbsp.push_back(0); rbsp.push_back(0);
+                i += 3;
+            } else {
+                rbsp.push_back(sps[i]);
+                ++i;
+            }
+        }
+        if (rbsp.size() < 4) return {1920, 1080};
+        size_t bit_pos = 24;
+
+        auto read_bit = [&]() -> uint32_t {
+            if (bit_pos / 8 >= rbsp.size()) return 0;
+            uint32_t v = (rbsp[bit_pos / 8] >> (7 - (bit_pos % 8))) & 1u;
+            ++bit_pos;
+            return v;
+        };
+        auto read_bits = [&](int n) -> uint32_t {
+            uint32_t v = 0;
+            for (int k = 0; k < n; ++k) v = (v << 1) | read_bit();
+            return v;
+        };
+        auto read_ue = [&]() -> uint32_t {
+            int zeros = 0;
+            while (read_bit() == 0 && zeros < 31) ++zeros;
+            return ((1u << zeros) - 1u) + read_bits(zeros);
+        };
+        auto read_se = [&]() -> int32_t {
+            uint32_t v = read_ue();
+            int32_t mag = (int32_t)((v + 1u) / 2u);
+            return (v % 2u == 0u) ? -mag : mag;
+        };
+
+        (void)read_ue(); // seq_parameter_set_id
+        uint8_t profile = rbsp[0];
+        uint32_t chroma_format = 1;
+        switch (profile) {
+            case 100: case 110: case 122: case 244: case 44:
+            case 83: case 86: case 118: case 128: case 138:
+            case 139: case 134: case 135: {
+                chroma_format = read_ue();
+                if (chroma_format == 3) (void)read_bit();
+                (void)read_ue(); // bit_depth_luma_minus8
+                (void)read_ue(); // bit_depth_chroma_minus8
+                (void)read_bit(); // qpprime_y_zero_transform_bypass_flag
+                if (read_bit() == 1) {
+                    int cnt = (chroma_format != 3) ? 8 : 12;
+                    for (int idx = 0; idx < cnt; ++idx) {
+                        if (read_bit() == 1) {
+                            int sz = (idx < 6) ? 16 : 64;
+                            int last_scale = 8, next_scale = 8;
+                            for (int k = 0; k < sz; ++k) {
+                                if (next_scale != 0) {
+                                    next_scale = (((last_scale + (int)read_se()) % 256) + 256) % 256;
+                                }
+                                last_scale = (next_scale == 0) ? last_scale : next_scale;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            default: break;
+        }
+        (void)read_ue(); // log2_max_frame_num_minus4
+        uint32_t poc_type = read_ue();
+        if (poc_type == 0) {
+            (void)read_ue();
+        } else if (poc_type == 1) {
+            (void)read_bit(); (void)read_se(); (void)read_se();
+            uint32_t n = read_ue();
+            uint32_t lim = std::min<uint32_t>(255u, n);
+            for (uint32_t k = 0; k < lim; ++k) (void)read_se();
+        }
+        (void)read_ue(); // max_num_ref_frames
+        (void)read_bit(); // gaps_in_frame_num_value_allowed_flag
+
+        uint32_t pic_width_mbs = read_ue() + 1;
+        uint32_t pic_height_map_units = read_ue() + 1;
+        uint32_t frame_mbs_only = read_bit();
+        if (frame_mbs_only == 0) (void)read_bit();
+        (void)read_bit(); // direct_8x8_inference_flag
+
+        uint32_t crop_left = 0, crop_right = 0, crop_top = 0, crop_bottom = 0;
+        if (read_bit() == 1) {
+            crop_left = read_ue();
+            crop_right = read_ue();
+            crop_top = read_ue();
+            crop_bottom = read_ue();
+        }
+        uint32_t crop_unit_x = (chroma_format == 0 || chroma_format == 3) ? 1u : 2u;
+        uint32_t crop_unit_y = (chroma_format == 1 ? 2u : 1u) * (2u - frame_mbs_only);
+        uint32_t raw_w = pic_width_mbs * 16u;
+        uint32_t raw_h = (2u - frame_mbs_only) * pic_height_map_units * 16u;
+        uint32_t sub_x = crop_unit_x * (crop_left + crop_right);
+        uint32_t sub_y = crop_unit_y * (crop_top + crop_bottom);
+        uint32_t w = (sub_x < raw_w) ? (raw_w - sub_x) : 0u;
+        uint32_t h = (sub_y < raw_h) ? (raw_h - sub_y) : 0u;
+        auto clamp_u16 = [](uint32_t v) -> uint16_t { return v > 65535u ? 65535u : (uint16_t)v; };
+        return {clamp_u16(w), clamp_u16(h)};
+    }
+
 public:
     static std::vector<MP4Track> demux(const fs::path& ts_path) {
         std::ifstream in(ts_path, std::ios::binary | std::ios::ate);
@@ -1643,34 +1766,39 @@ public:
 
         uint16_t pmt_pid = 0xffff, v_pid = 0xffff, a_pid = 0xffff;
         std::vector<uint8_t> v_pes, a_pes;
-        std::vector<AU> v_units;
+        std::vector<uint8_t> v_es;
+        std::vector<VideoPESMark> v_marks;
         std::vector<std::vector<uint8_t>> a_adts;
 
-        auto parse_pes = [](const std::vector<uint8_t>& pes, int64_t& pts, int64_t& dts, size_t& es_off) -> bool {
+        auto parse_pes = [](const std::vector<uint8_t>& pes, int64_t& pts, int64_t& dts, bool& has_pts, size_t& es_off) -> bool {
             if (pes.size() < 9 || pes[0] != 0 || pes[1] != 0 || pes[2] != 1) return false;
             uint8_t f2 = pes[7];
             es_off = 9 + pes[8];
             if (es_off > pes.size()) return false;
+            has_pts = false;
             auto rpts = [&](size_t o) -> int64_t {
                 return ((int64_t)((pes[o] >> 1) & 7) << 30) | ((int64_t)pes[o+1] << 22) |
                        ((int64_t)((pes[o+2] >> 1) & 0x7f) << 15) | ((int64_t)pes[o+3] << 7) | ((pes[o+4] >> 1) & 0x7f);
             };
             if ((f2 & 0x80) && pes.size() >= 14) {
-                pts = rpts(9); dts = pts;
+                pts = rpts(9); dts = pts; has_pts = true;
                 if ((f2 & 0x40) && pes.size() >= 19) dts = rpts(14);
             }
             return true;
         };
 
         auto flush_v = [&]() {
-            int64_t pts = 0, dts = 0; size_t eo = 0;
-            if (!v_pes.empty() && parse_pes(v_pes, pts, dts, eo))
-                v_units.push_back({pts, dts, std::vector<uint8_t>(v_pes.begin() + eo, v_pes.end())});
+            int64_t pts = 0, dts = 0; bool has_pts = false; size_t eo = 0;
+            if (!v_pes.empty() && parse_pes(v_pes, pts, dts, has_pts, eo) && eo < v_pes.size()) {
+                size_t mark_off = v_es.size();
+                v_es.insert(v_es.end(), v_pes.begin() + eo, v_pes.end());
+                v_marks.push_back({mark_off, pts, dts, has_pts});
+            }
             v_pes.clear();
         };
         auto flush_a = [&]() {
-            int64_t pts = 0, dts = 0; size_t eo = 0;
-            if (!a_pes.empty() && parse_pes(a_pes, pts, dts, eo)) {
+            int64_t pts = 0, dts = 0; bool has_pts = false; size_t eo = 0;
+            if (!a_pes.empty() && parse_pes(a_pes, pts, dts, has_pts, eo)) {
                 size_t p = eo;
                 while (p + 7 <= a_pes.size()) {
                     if (a_pes[p] == 0xff && (a_pes[p+1] & 0xf0) == 0xf0) {
@@ -1731,45 +1859,144 @@ public:
         flush_v(); flush_a();
 
         std::vector<MP4Track> out;
-        if (!v_units.empty()) {
-            std::vector<uint8_t> sps, pps;
+        if (!v_es.empty() && !v_marks.empty()) {
+            // Split continuous ES buffer into NAL unit index ranges
+            std::vector<NALURange> nalus;
+            size_t i = 0, ns = std::string::npos;
+            const size_t n = v_es.size();
+            while (i + 3 <= n) {
+                size_t scl = 0;
+                if (v_es[i] == 0 && v_es[i + 1] == 0) {
+                    if (v_es[i + 2] == 1) scl = 3;
+                    else if (i + 4 <= n && v_es[i + 2] == 0 && v_es[i + 3] == 1) scl = 4;
+                }
+                if (scl) {
+                    if (ns != std::string::npos && i > ns) nalus.push_back({ns, i});
+                    ns = i + scl; i += scl;
+                } else ++i;
+            }
+            if (ns != std::string::npos && ns < n) nalus.push_back({ns, n});
+
+            // Group NAL units into H.264 Access Units (H.264 7.4.1.2.3)
+            std::vector<AccessUnitRange> aus;
+            size_t cur_start = 0;
+            bool cur_has_vcl = false;
+            bool in_au = false;
+            for (size_t idx = 0; idx < nalus.size(); ++idx) {
+                const auto& r = nalus[idx];
+                uint8_t nt = v_es[r.start] & 0x1f;
+                bool is_vcl = (nt >= 1 && nt <= 5);
+                bool starts_new_au = false;
+                if (nt == 9) {
+                    starts_new_au = true;
+                } else if (cur_has_vcl && (nt == 6 || nt == 7 || nt == 8 || (nt >= 14 && nt <= 18))) {
+                    starts_new_au = true;
+                } else if (cur_has_vcl && (nt == 1 || nt == 5) && (r.end - r.start >= 2) && ((v_es[r.start + 1] & 0x80) != 0)) {
+                    starts_new_au = true;
+                }
+
+                if (starts_new_au && in_au) {
+                    aus.push_back({cur_start, idx, 0, 0});
+                    cur_start = idx;
+                    cur_has_vcl = false;
+                }
+                if (!in_au) {
+                    cur_start = idx;
+                    in_au = true;
+                }
+                if (is_vcl) cur_has_vcl = true;
+            }
+            if (in_au && cur_start < nalus.size()) {
+                aus.push_back({cur_start, nalus.size(), 0, 0});
+            }
+
+            // Assign PTS/DTS per H.222.0 2.4.3.7 from the PES holding each AU's first NAL header byte
+            std::vector<uint8_t> pes_used(v_marks.size(), 0);
+            size_t pes_idx = 0;
+            bool has_prev_au = false;
+            int64_t prev_pts = 0, prev_dts = 0;
+            bool prev_was_timestamped = false;
+            int64_t last_dts_step = 3003;
+
+            for (auto& au : aus) {
+                size_t first_nal_start = nalus[au.nal_start].start;
+                while (pes_idx + 1 < v_marks.size() && v_marks[pes_idx + 1].es_offset <= first_nal_start) {
+                    ++pes_idx;
+                }
+                int64_t pts = 0, dts = 0;
+                if (v_marks[pes_idx].has_pts && !pes_used[pes_idx]) {
+                    pes_used[pes_idx] = 1;
+                    pts = v_marks[pes_idx].pts;
+                    dts = v_marks[pes_idx].dts;
+                    if (prev_was_timestamped && dts > prev_dts) {
+                        last_dts_step = dts - prev_dts;
+                    }
+                    prev_was_timestamped = true;
+                } else {
+                    if (!has_prev_au) {
+                        pts = 0; dts = 0;
+                    } else {
+                        dts = prev_dts + last_dts_step;
+                        pts = dts + (prev_pts - prev_dts);
+                    }
+                    prev_was_timestamped = false;
+                }
+                au.pts = pts;
+                au.dts = dts;
+                has_prev_au = true;
+                prev_pts = pts;
+                prev_dts = dts;
+            }
+
+            // Build one length-prefixed AVCC sample per AU
+            bool has_sps = false, has_pps = false;
+            NALURange sps_r{}, pps_r{};
             MP4Track vt; vt.track_id = 1; vt.kind = "vide"; vt.timescale = 90000; vt.width = 1920; vt.height = 1080;
-            for (size_t idx = 0; idx < v_units.size(); ++idx) {
-                const auto& u = v_units[idx].es;
+            vt.samples.reserve(aus.size());
+            std::vector<int64_t> sample_dts;
+            sample_dts.reserve(aus.size());
+
+            for (const auto& au : aus) {
+                size_t sample_cap = 0;
+                for (size_t ni = au.nal_start; ni < au.nal_end; ++ni) {
+                    const auto& r = nalus[ni];
+                    uint8_t nt = v_es[r.start] & 0x1f;
+                    if (nt == 7 || nt == 8 || nt == 9) continue;
+                    sample_cap += 4 + (r.end - r.start);
+                }
+
                 BinBuf sample;
+                sample.reserve(sample_cap);
                 bool idr = false, vcl = false;
-                size_t i = 0, ns = std::string::npos;
-                auto emit_nal = [&](size_t a, size_t b) {
-                    if (b <= a) return;
-                    uint8_t nt = u[a] & 0x1f;
-                    if (nt == 7) { sps.assign(u.begin() + a, u.begin() + b); return; }
-                    if (nt == 8) { pps.assign(u.begin() + a, u.begin() + b); return; }
-                    if (nt == 9) return;
+                for (size_t ni = au.nal_start; ni < au.nal_end; ++ni) {
+                    const auto& r = nalus[ni];
+                    uint8_t nt = v_es[r.start] & 0x1f;
+                    if (nt == 7) { sps_r = r; has_sps = true; continue; }
+                    if (nt == 8) { pps_r = r; has_pps = true; continue; }
+                    if (nt == 9) continue;
                     if (nt == 5) { idr = true; vcl = true; }
                     else if (nt >= 1 && nt <= 4) vcl = true;
-                    sample.u32((uint32_t)(b - a));
-                    sample.bytes(&u[a], b - a);
-                };
-                while (i + 3 <= u.size()) {
-                    size_t scl = 0;
-                    if (u[i] == 0 && u[i+1] == 0) {
-                        if (u[i+2] == 1) scl = 3;
-                        else if (i + 4 <= u.size() && u[i+2] == 0 && u[i+3] == 1) scl = 4;
-                    }
-                    if (scl) {
-                        if (ns != std::string::npos) emit_nal(ns, i);
-                        ns = i + scl; i += scl;
-                    } else ++i;
+                    sample.u32((uint32_t)(r.end - r.start));
+                    sample.bytes(&v_es[r.start], r.end - r.start);
                 }
-                if (ns != std::string::npos && ns < u.size()) emit_nal(ns, u.size());
                 if (vcl && sample.size() > 0) {
-                    int64_t next_dts = (idx + 1 < v_units.size()) ? v_units[idx+1].dts : (v_units[idx].dts + 3000);
-                    uint32_t dur = (uint32_t)std::max<int64_t>(1, next_dts - v_units[idx].dts);
-                    int32_t cts = (int32_t)(v_units[idx].pts - v_units[idx].dts);
-                    vt.samples.push_back({0, 0, (uint32_t)sample.size(), dur, cts, idr, std::move(sample.d)});
+                    int32_t cts = (int32_t)(au.pts - au.dts);
+                    vt.samples.push_back({0, 0, (uint32_t)sample.size(), 3000, cts, idr, std::move(sample.d)});
+                    sample_dts.push_back(au.dts);
                 }
             }
-            if (sps.size() >= 4 && !pps.empty() && !vt.samples.empty()) {
+            for (size_t si = 0; si < vt.samples.size(); ++si) {
+                int64_t next_dts = (si + 1 < sample_dts.size()) ? sample_dts[si + 1] : (sample_dts[si] + 3000);
+                vt.samples[si].duration = (uint32_t)std::max<int64_t>(1, next_dts - sample_dts[si]);
+            }
+
+            if (has_sps && (sps_r.end - sps_r.start) >= 4 && has_pps && !vt.samples.empty()) {
+                std::vector<uint8_t> sps(v_es.begin() + sps_r.start, v_es.begin() + sps_r.end);
+                std::vector<uint8_t> pps(v_es.begin() + pps_r.start, v_es.begin() + pps_r.end);
+                auto [w, h] = parse_h264_sps_dimensions(sps);
+                vt.width = w > 0 ? w : 1920;
+                vt.height = h > 0 ? h : 1080;
+
                 BinBuf stsd; stsd.u8(0); stsd.u24(0); stsd.u32(1);
                 stsd.box("avc1", [&](BinBuf& b) {
                     b.zeros(6); b.u16(1); b.zeros(16); b.u16(vt.width); b.u16(vt.height);
@@ -1783,6 +2010,8 @@ public:
                 vt.stsd_payload = std::move(stsd.d);
                 out.push_back(std::move(vt));
             }
+            v_es.clear();
+            v_es.shrink_to_fit();
         }
         if (!a_adts.empty()) {
             static const uint32_t srates[] = {96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};

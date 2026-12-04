@@ -4,10 +4,23 @@ import Foundation
 /// Enables zero-FFmpeg remuxing of `.ts` HLS streams directly into fast-start `.mp4` / `.m4a`.
 public enum TSDemuxer {
 
-    private struct RawAccessUnit {
+    private struct VideoPESMark {
+        var esOffset: Int
         var pts90k: Int64
         var dts90k: Int64
-        var payload: Data
+        var hasPTS: Bool
+    }
+
+    private struct NALURange {
+        var start: Int
+        var end: Int
+    }
+
+    private struct AccessUnitRange {
+        var nalStartIdx: Int
+        var nalEndIdx: Int
+        var pts90k: Int64
+        var dts90k: Int64
     }
 
     public static func demuxToTracks(tsFileURL: URL) throws -> [MP4Track] {
@@ -29,21 +42,24 @@ public enum TSDemuxer {
 
         var vPES = Data()
         var aPES = Data()
-        var vUnits: [RawAccessUnit] = []
+        var vES = Data()
+        var vMarks: [VideoPESMark] = []
         var aFrames: [(pts90k: Int64, frame: Data)] = []
 
         func flushVideoPES() {
             guard !vPES.isEmpty else { return }
-            if let (pts, dts, es) = parsePES(vPES) {
-                vUnits.append(RawAccessUnit(pts90k: pts, dts90k: dts, payload: es))
+            if let (pts, dts, hasPTS, esStart) = parsePES(vPES), esStart < vPES.count {
+                let markOffset = vES.count
+                vES.append(vPES[(vPES.startIndex + esStart)..<vPES.endIndex])
+                vMarks.append(VideoPESMark(esOffset: markOffset, pts90k: pts, dts90k: dts, hasPTS: hasPTS))
             }
             vPES.removeAll(keepingCapacity: true)
         }
 
         func flushAudioPES() {
             guard !aPES.isEmpty else { return }
-            if let (pts, _, es) = parsePES(aPES) {
-                extractADTSFrames(es, basePTS: pts, into: &aFrames)
+            if let (pts, _, _, esStart) = parsePES(aPES) {
+                extractADTSFrames(Data(aPES[(aPES.startIndex + esStart)...]), basePTS: pts, into: &aFrames)
             }
             aPES.removeAll(keepingCapacity: true)
         }
@@ -118,33 +134,36 @@ public enum TSDemuxer {
         flushAudioPES()
 
         var outTracks: [MP4Track] = []
-        if let vTrack = buildH264Track(from: vUnits) {
+        if let vTrack = buildH264Track(es: vES, marks: vMarks) {
             outTracks.append(vTrack)
         }
+        vES.removeAll(keepingCapacity: false)
         if let aTrack = buildAACTrack(from: aFrames) {
             outTracks.append(aTrack)
         }
         return outTracks
     }
 
-    private static func parsePES(_ pes: Data) -> (pts: Int64, dts: Int64, es: Data)? {
+    private static func parsePES(_ pes: Data) -> (pts: Int64, dts: Int64, hasPTS: Bool, esStart: Int)? {
         guard pes.count >= 9,
-              pes[0] == 0x00, pes[1] == 0x00, pes[2] == 0x01 else { return nil }
-        let flags2 = pes[7]
-        let hdrDataLen = Int(pes[8])
+              pes[pes.startIndex] == 0x00, pes[pes.startIndex + 1] == 0x00, pes[pes.startIndex + 2] == 0x01 else { return nil }
+        let flags2 = pes[pes.startIndex + 7]
+        let hdrDataLen = Int(pes[pes.startIndex + 8])
         let esStart = 9 + hdrDataLen
         guard esStart <= pes.count else { return nil }
 
         var pts: Int64 = 0
         var dts: Int64 = 0
+        var hasPTS = false
         if (flags2 & 0x80) != 0, pes.count >= 14 {
-            pts = readPTS(pes, at: 9)
+            pts = readPTS(pes, at: pes.startIndex + 9)
             dts = pts
+            hasPTS = true
             if (flags2 & 0x40) != 0, pes.count >= 19 {
-                dts = readPTS(pes, at: 14)
+                dts = readPTS(pes, at: pes.startIndex + 14)
             }
         }
-        return (pts, dts, Data(pes[esStart...]))
+        return (pts, dts, hasPTS, esStart)
     }
 
     private static func readPTS(_ d: Data, at off: Int) -> Int64 {
@@ -158,73 +177,180 @@ public enum TSDemuxer {
 
     // MARK: - H.264 Annex-B -> Length-Prefixed AVCC MP4Track
 
-    private static func splitAnnexBNALUs(_ es: Data) -> [Data] {
-        var nalus: [Data] = []
-        let bytes = [UInt8](es)
-        let n = bytes.count
-        var i = 0
-        var naluStart = -1
+    private static func splitAnnexBNALURanges(_ es: Data) -> [NALURange] {
+        var nalus: [NALURange] = []
+        es.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let n = raw.count
+            var i = 0
+            var naluStart = -1
 
-        while i + 3 <= n {
-            var scLen = 0
-            if bytes[i] == 0 && bytes[i + 1] == 0 {
-                if bytes[i + 2] == 1 { scLen = 3 }
-                else if i + 4 <= n && bytes[i + 2] == 0 && bytes[i + 3] == 1 { scLen = 4 }
-            }
-            if scLen > 0 {
-                if naluStart >= 0 && i > naluStart {
-                    nalus.append(Data(bytes[naluStart..<i]))
+            while i + 3 <= n {
+                var scLen = 0
+                if bytes[i] == 0 && bytes[i + 1] == 0 {
+                    if bytes[i + 2] == 1 { scLen = 3 }
+                    else if i + 4 <= n && bytes[i + 2] == 0 && bytes[i + 3] == 1 { scLen = 4 }
                 }
-                naluStart = i + scLen
-                i += scLen
-            } else {
-                i += 1
+                if scLen > 0 {
+                    if naluStart >= 0 && i > naluStart {
+                        nalus.append(NALURange(start: naluStart, end: i))
+                    }
+                    naluStart = i + scLen
+                    i += scLen
+                } else {
+                    i += 1
+                }
             }
-        }
-        if naluStart >= 0 && naluStart < n {
-            nalus.append(Data(bytes[naluStart..<n]))
+            if naluStart >= 0 && naluStart < n {
+                nalus.append(NALURange(start: naluStart, end: n))
+            }
         }
         return nalus
     }
 
-    private static func buildH264Track(from units: [RawAccessUnit]) -> MP4Track? {
-        guard !units.isEmpty else { return nil }
-        var sps: Data?
-        var pps: Data?
-        var mp4Samples: [MP4Sample] = []
+    private static func buildH264Track(es: Data, marks: [VideoPESMark]) -> MP4Track? {
+        guard !es.isEmpty, !marks.isEmpty else { return nil }
+        let nalus = splitAnnexBNALURanges(es)
+        guard !nalus.isEmpty else { return nil }
 
-        for (idx, u) in units.enumerated() {
-            let nalus = splitAnnexBNALUs(u.payload)
-            var avccSample = BinaryBuffer(capacity: u.payload.count)
+        // Group NAL units into H.264 Access Units (H.264 7.4.1.2.3)
+        var aus: [AccessUnitRange] = []
+        es.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var curStart = 0
+            var curHasVCL = false
+            var inAU = false
+
+            for idx in 0..<nalus.count {
+                let r = nalus[idx]
+                let nalType = bytes[r.start] & 0x1f
+                let isVCL = (nalType >= 1 && nalType <= 5)
+                let startsNewAU: Bool
+                if nalType == 9 {
+                    startsNewAU = true
+                } else if curHasVCL && (nalType == 6 || nalType == 7 || nalType == 8 || (nalType >= 14 && nalType <= 18)) {
+                    startsNewAU = true
+                } else if curHasVCL && (nalType == 1 || nalType == 5) && (r.end - r.start >= 2) && ((bytes[r.start + 1] & 0x80) != 0) {
+                    startsNewAU = true
+                } else {
+                    startsNewAU = false
+                }
+
+                if startsNewAU && inAU {
+                    aus.append(AccessUnitRange(nalStartIdx: curStart, nalEndIdx: idx, pts90k: 0, dts90k: 0))
+                    curStart = idx
+                    curHasVCL = false
+                }
+                if !inAU {
+                    curStart = idx
+                    inAU = true
+                }
+                if isVCL {
+                    curHasVCL = true
+                }
+            }
+            if inAU && curStart < nalus.count {
+                aus.append(AccessUnitRange(nalStartIdx: curStart, nalEndIdx: nalus.count, pts90k: 0, dts90k: 0))
+            }
+        }
+        guard !aus.isEmpty else { return nil }
+
+        // Assign PTS/DTS per H.222.0 2.4.3.7 from the PES holding each AU's first NAL header byte
+        var pesUsed = [Bool](repeating: false, count: marks.count)
+        var pesIdx = 0
+        var hasPrevAU = false
+        var prevPTS: Int64 = 0
+        var prevDTS: Int64 = 0
+        var prevWasTimestamped = false
+        var lastDTSStep: Int64 = 3003
+
+        for i in 0..<aus.count {
+            let firstNalStart = nalus[aus[i].nalStartIdx].start
+            while pesIdx + 1 < marks.count && marks[pesIdx + 1].esOffset <= firstNalStart {
+                pesIdx += 1
+            }
+            let pts: Int64
+            let dts: Int64
+            if marks[pesIdx].hasPTS && !pesUsed[pesIdx] {
+                pesUsed[pesIdx] = true
+                pts = marks[pesIdx].pts90k
+                dts = marks[pesIdx].dts90k
+                if prevWasTimestamped && dts > prevDTS {
+                    lastDTSStep = dts - prevDTS
+                }
+                prevWasTimestamped = true
+            } else {
+                if !hasPrevAU {
+                    pts = 0
+                    dts = 0
+                } else {
+                    dts = prevDTS + lastDTSStep
+                    pts = dts + (prevPTS - prevDTS)
+                }
+                prevWasTimestamped = false
+            }
+            aus[i].pts90k = pts
+            aus[i].dts90k = dts
+            hasPrevAU = true
+            prevPTS = pts
+            prevDTS = dts
+        }
+
+        // Build one length-prefixed AVCC sample per AU
+        var spsRange: NALURange?
+        var ppsRange: NALURange?
+        var mp4Samples: [MP4Sample] = []
+        var sampleDTS: [Int64] = []
+        mp4Samples.reserveCapacity(aus.count)
+        sampleDTS.reserveCapacity(aus.count)
+
+        let esBase = es.startIndex
+        for au in aus {
+            var sampleCap = 0
+            for ni in au.nalStartIdx..<au.nalEndIdx {
+                let r = nalus[ni]
+                let nalType = es[esBase + r.start] & 0x1f
+                if nalType == 7 || nalType == 8 || nalType == 9 { continue }
+                sampleCap += 4 + (r.end - r.start)
+            }
+
+            var avccSample = BinaryBuffer(capacity: sampleCap)
             var isIDR = false
             var hasVCL = false
 
-            for nalu in nalus where !nalu.isEmpty {
-                let nalType = nalu[nalu.startIndex] & 0x1f
-                if nalType == 7 { sps = nalu; continue }
-                if nalType == 8 { pps = nalu; continue }
+            for ni in au.nalStartIdx..<au.nalEndIdx {
+                let r = nalus[ni]
+                let nalType = es[esBase + r.start] & 0x1f
+                if nalType == 7 { spsRange = r; continue }
+                if nalType == 8 { ppsRange = r; continue }
                 if nalType == 9 { continue } // AUD
                 if nalType == 5 { isIDR = true; hasVCL = true }
                 else if (1...4).contains(nalType) { hasVCL = true }
 
-                avccSample.u32(UInt32(nalu.count))
-                avccSample.bytes(nalu)
+                avccSample.u32(UInt32(r.end - r.start))
+                avccSample.bytes(es[(esBase + r.start)..<(esBase + r.end)])
             }
             guard hasVCL, avccSample.count > 0 else { continue }
 
-            let nextDTS = (idx + 1 < units.count) ? units[idx + 1].dts90k : (u.dts90k + 3000)
-            let dur = UInt32(clamping: max(1, nextDTS - u.dts90k))
-            let cts = Int32(clamping: u.pts90k - u.dts90k)
+            let cts = Int32(clamping: au.pts90k - au.dts90k)
             mp4Samples.append(MP4Sample(
                 size: UInt32(avccSample.count),
-                duration: dur,
+                duration: 3000,
                 ctsOffset: cts,
                 isSync: isIDR,
                 inlineData: avccSample.data
             ))
+            sampleDTS.append(au.dts90k)
+        }
+        for i in 0..<mp4Samples.count {
+            let nextDTS = (i + 1 < sampleDTS.count) ? sampleDTS[i + 1] : (sampleDTS[i] + 3000)
+            mp4Samples[i].duration = UInt32(clamping: max(1, nextDTS - sampleDTS[i]))
         }
 
-        guard let sps, sps.count >= 4, let pps, !mp4Samples.isEmpty else { return nil }
+        guard let spsR = spsRange, (spsR.end - spsR.start) >= 4,
+              let ppsR = ppsRange, !mp4Samples.isEmpty else { return nil }
+        let sps = Data(es[(esBase + spsR.start)..<(esBase + spsR.end)])
+        let pps = Data(es[(esBase + ppsR.start)..<(esBase + ppsR.end)])
         let (width, height) = parseH264SPSDimensions(sps)
 
         var stsd = BinaryBuffer()

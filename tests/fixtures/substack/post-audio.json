@@ -1,0 +1,46 @@
+{
+  "id": 179565817,
+  "slug": "bank-wars-and-novel-territory",
+  "title": "Bank Wars  & Novel Territory ",
+  "subtitle": "Too early to panic. ",
+  "description": "Too early to panic.",
+  "type": "podcast",
+  "audience": "everyone",
+  "free_unlock_required": false,
+  "post_date": "2025-11-21T15:51:31.447Z",
+  "canonical_url": "https://clifhigh.substack.com/p/bank-wars-and-novel-territory",
+  "cover_image": "https://bucketeer-e05bbc84-baa3-437e-9518-adb32be77984.s3.amazonaws.com/public/images/06933ab5-3483-4055-9428-7ddcbb6022a4_3000x3000.png",
+  "podcast_url": "https://api.substack.com/api/v1/audio/upload/d77cdd1a-4bf8-4353-b410-cf3924bdc249/src",
+  "podcast_duration": 1008.66614,
+  "podcast_episode_image_url": "https://bucketeer-e05bbc84-baa3-437e-9518-adb32be77984.s3.amazonaws.com/public/images/06933ab5-3483-4055-9428-7ddcbb6022a4_3000x3000.png",
+  "video_upload_id": null,
+  "videoUpload": null,
+  "podcastUpload": {
+    "id": "d77cdd1a-4bf8-4353-b410-cf3924bdc249",
+    "name": "donotpanic.mp3",
+    "state": "transcoded",
+    "duration": 1008.66614,
+    "width": null,
+    "height": null,
+    "media_type": "audio",
+    "is_mux": false,
+    "transcription": {
+      "media_upload_id": "d77cdd1a-4bf8-4353-b410-cf3924bdc249",
+      "status": "transcribed",
+      "language": null,
+      "signed_captions": [
+        {
+          "language": "en",
+          "url": "https://substackcdn.com/video_upload/post/179565817/d77cdd1a-4bf8-4353-b410-cf3924bdc249/1763739246/en.vtt?Expires=1796931359&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+          "original": true
+        }
+      ]
+    }
+  },
+  "publishedBylines": [
+    {
+      "name": "clif high",
+      "handle": "clifhigh"
+    }
+  ]
+}

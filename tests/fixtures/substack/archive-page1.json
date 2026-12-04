@@ -1,0 +1,311 @@
+{
+  "posts": [
+    {
+      "id": 227724282,
+      "slug": "material-one-and-material-two",
+      "title": "Material One and Material Two",
+      "subtitle": "The Devil is in the details. ",
+      "description": "The Devil is in the details.",
+      "type": "podcast",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-12-03T19:35:41.766Z",
+      "canonical_url": "https://clifhigh.substack.com/p/material-one-and-material-two",
+      "cover_image": "https://substack-video.s3.amazonaws.com/video_upload/post/227724282/cfe32146-f46f-45b6-8179-8d555acf9ff7/transcoded-00001.png",
+      "podcast_url": "https://api.substack.com/api/v1/audio/upload/fbcc840d-5975-451d-9d45-d891ded2a5f7/src",
+      "podcast_duration": 65.38449,
+      "podcast_episode_image_url": "https://bucketeer-e05bbc84-baa3-437e-9518-adb32be77984.s3.amazonaws.com/public/images/06933ab5-3483-4055-9428-7ddcbb6022a4_3000x3000.png",
+      "video_upload_id": "cfe32146-f46f-45b6-8179-8d555acf9ff7",
+      "videoUpload": {
+        "id": "cfe32146-f46f-45b6-8179-8d555acf9ff7",
+        "name": "materialone.mp4",
+        "state": "transcoded",
+        "duration": 65.39867,
+        "width": 1920,
+        "height": 1080,
+        "media_type": "video",
+        "is_mux": true,
+        "transcription": null,
+        "extractedAudio": {
+          "id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+          "name": null,
+          "state": "transcoded",
+          "duration": 65.38449,
+          "width": null,
+          "height": null,
+          "media_type": "audio",
+          "is_mux": null,
+          "transcription": {
+            "media_upload_id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+            "status": "transcribed",
+            "language": "en",
+            "signed_captions": [
+              {
+                "language": "en",
+                "url": "https://substackcdn.com/video_upload/post/227724282/fbcc840d-5975-451d-9d45-d891ded2a5f7/1796326479/en.vtt?Expires=1797019745&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+                "original": true
+              }
+            ]
+          }
+        }
+      },
+      "podcastUpload": {
+        "id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+        "name": null,
+        "state": "transcoded",
+        "duration": 65.38449,
+        "width": null,
+        "height": null,
+        "media_type": "audio",
+        "is_mux": null,
+        "transcription": {
+          "media_upload_id": "fbcc840d-5975-451d-9d45-d891ded2a5f7",
+          "status": "transcribed",
+          "language": "en",
+          "signed_captions": [
+            {
+              "language": "en",
+              "url": "https://substackcdn.com/video_upload/post/227724282/fbcc840d-5975-451d-9d45-d891ded2a5f7/1796326479/en.vtt?Expires=1797019745&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+              "original": true
+            }
+          ]
+        }
+      },
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 227561276,
+      "slug": "what-will-democrats-encounter-in",
+      "title": "What will democrats encounter in Dec 2026 and Jan 2027",
+      "subtitle": "Human fully quantum entangled with Universal Consciousness Substrate ",
+      "description": "Human fully quantum entangled with Universal Consciousness Substrate",
+      "type": "podcast",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-12-02T18:43:01.373Z",
+      "canonical_url": "https://clifhigh.substack.com/p/what-will-democrats-encounter-in",
+      "cover_image": "https://substack-video.s3.amazonaws.com/video_upload/post/227561276/092a5c94-4efd-4a8b-8cad-b9738fbc82da/transcoded-00001.png",
+      "podcast_url": "https://api.substack.com/api/v1/audio/upload/79b9a95c-902e-464e-9d9d-1f95a991893c/src",
+      "podcast_duration": 49.266937,
+      "podcast_episode_image_url": "https://bucketeer-e05bbc84-baa3-437e-9518-adb32be77984.s3.amazonaws.com/public/images/06933ab5-3483-4055-9428-7ddcbb6022a4_3000x3000.png",
+      "video_upload_id": "092a5c94-4efd-4a8b-8cad-b9738fbc82da",
+      "videoUpload": {
+        "id": "092a5c94-4efd-4a8b-8cad-b9738fbc82da",
+        "name": "democrats.mp4",
+        "state": "transcoded",
+        "duration": 49.266666,
+        "width": 1920,
+        "height": 1080,
+        "media_type": "video",
+        "is_mux": true,
+        "transcription": null,
+        "extractedAudio": {
+          "id": "79b9a95c-902e-464e-9d9d-1f95a991893c",
+          "name": null,
+          "state": "transcoded",
+          "duration": 49.266937,
+          "width": null,
+          "height": null,
+          "media_type": "audio",
+          "is_mux": null,
+          "transcription": {
+            "media_upload_id": "79b9a95c-902e-464e-9d9d-1f95a991893c",
+            "status": "transcribed",
+            "language": "en",
+            "signed_captions": [
+              {
+                "language": "en",
+                "url": "https://substackcdn.com/video_upload/post/227561276/79b9a95c-902e-464e-9d9d-1f95a991893c/1796236976/en.vtt?Expires=1797017950&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+                "original": true
+              }
+            ]
+          }
+        }
+      },
+      "podcastUpload": {
+        "id": "79b9a95c-902e-464e-9d9d-1f95a991893c",
+        "name": null,
+        "state": "transcoded",
+        "duration": 49.266937,
+        "width": null,
+        "height": null,
+        "media_type": "audio",
+        "is_mux": null,
+        "transcription": {
+          "media_upload_id": "79b9a95c-902e-464e-9d9d-1f95a991893c",
+          "status": "transcribed",
+          "language": "en",
+          "signed_captions": [
+            {
+              "language": "en",
+              "url": "https://substackcdn.com/video_upload/post/227561276/79b9a95c-902e-464e-9d9d-1f95a991893c/1796236976/en.vtt?Expires=1797017950&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+              "original": true
+            }
+          ]
+        }
+      },
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 227556298,
+      "slug": "what-is-next-in-the-ilhan-omar-story",
+      "title": "What is next in the Ilhan Omar story?",
+      "subtitle": "Three card pull by a human quantum entangled with Universe Consciousness Substrate. ",
+      "description": "Three card pull by a human quantum entangled with Universe Consciousness Substrate.",
+      "type": "podcast",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-12-02T18:05:07.276Z",
+      "canonical_url": "https://clifhigh.substack.com/p/what-is-next-in-the-ilhan-omar-story",
+      "cover_image": "https://substack-video.s3.amazonaws.com/video_upload/post/227556298/2069fb5c-a76a-42a8-9038-fb957239dbc4/transcoded-00001.png",
+      "podcast_url": "https://api.substack.com/api/v1/audio/upload/eed6c0d8-bf5e-403e-b0e9-fa1c7a516b69/src",
+      "podcast_duration": 54.334694,
+      "podcast_episode_image_url": "https://bucketeer-e05bbc84-baa3-437e-9518-adb32be77984.s3.amazonaws.com/public/images/06933ab5-3483-4055-9428-7ddcbb6022a4_3000x3000.png",
+      "video_upload_id": "2069fb5c-a76a-42a8-9038-fb957239dbc4",
+      "videoUpload": {
+        "id": "2069fb5c-a76a-42a8-9038-fb957239dbc4",
+        "name": "omaradssvert.mp4",
+        "state": "transcoded",
+        "duration": 54.375,
+        "width": 416,
+        "height": 752,
+        "media_type": "video",
+        "is_mux": true,
+        "transcription": null,
+        "extractedAudio": {
+          "id": "eed6c0d8-bf5e-403e-b0e9-fa1c7a516b69",
+          "name": null,
+          "state": "transcoded",
+          "duration": 54.334694,
+          "width": null,
+          "height": null,
+          "media_type": "audio",
+          "is_mux": null,
+          "transcription": {
+            "media_upload_id": "eed6c0d8-bf5e-403e-b0e9-fa1c7a516b69",
+            "status": "transcribed",
+            "language": "en",
+            "signed_captions": [
+              {
+                "language": "en",
+                "url": "https://substackcdn.com/video_upload/post/227556298/eed6c0d8-bf5e-403e-b0e9-fa1c7a516b69/1796234655/en.vtt?Expires=1797018236&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+                "original": true
+              }
+            ]
+          }
+        }
+      },
+      "podcastUpload": {
+        "id": "eed6c0d8-bf5e-403e-b0e9-fa1c7a516b69",
+        "name": null,
+        "state": "transcoded",
+        "duration": 54.334694,
+        "width": null,
+        "height": null,
+        "media_type": "audio",
+        "is_mux": null,
+        "transcription": {
+          "media_upload_id": "eed6c0d8-bf5e-403e-b0e9-fa1c7a516b69",
+          "status": "transcribed",
+          "language": "en",
+          "signed_captions": [
+            {
+              "language": "en",
+              "url": "https://substackcdn.com/video_upload/post/227556298/eed6c0d8-bf5e-403e-b0e9-fa1c7a516b69/1796234655/en.vtt?Expires=1797018236&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+              "original": true
+            }
+          ]
+        }
+      },
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 223833714,
+      "slug": "galaxy-tarot-is-now-available",
+      "title": "Galaxy Tarot is now available",
+      "subtitle": "How do you know your tarot is even close when it does not model your reality?",
+      "description": "How do you know your tarot is even close when it does not model your reality?",
+      "type": "newsletter",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-11-06T22:27:45.444Z",
+      "canonical_url": "https://clifhigh.substack.com/p/galaxy-tarot-is-now-available",
+      "cover_image": null,
+      "podcast_url": null,
+      "podcast_duration": null,
+      "video_upload_id": null,
+      "videoUpload": null,
+      "podcastUpload": null,
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 223800594,
+      "slug": "handheld-thermal-biofeedback-device",
+      "title": "Handheld Thermal Biofeedback Device with Non-Contact Infrared Skin-Temperature Sensing for Intention-Modulated Light-Emitting Diode Output ",
+      "subtitle": "Patent Pending",
+      "description": "Patent Pending",
+      "type": "newsletter",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-11-06T17:41:18.355Z",
+      "canonical_url": "https://clifhigh.substack.com/p/handheld-thermal-biofeedback-device",
+      "cover_image": "https://substackcdn.com/image/fetch/$s_!AZ9b!,f_auto,q_auto:good,fl_progressive:steep/https%3A%2F%2Fsubstack-post-media.s3.amazonaws.com%2Fpublic%2Fimages%2F9e0fec0d-c85c-466b-8fa4-3d57232028a9_1168x784.jpeg",
+      "podcast_url": null,
+      "podcast_duration": null,
+      "video_upload_id": null,
+      "videoUpload": null,
+      "podcastUpload": null,
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 220850676,
+      "slug": "you-too-will-die",
+      "title": "“You, too, will die.”",
+      "subtitle": "Fixing AI. ",
+      "description": "Fixing AI.",
+      "type": "newsletter",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-10-17T14:29:15.686Z",
+      "canonical_url": "https://clifhigh.substack.com/p/you-too-will-die",
+      "cover_image": "https://substackcdn.com/image/fetch/$s_!A_nZ!,f_auto,q_auto:good,fl_progressive:steep/https%3A%2F%2Fsubstack-post-media.s3.amazonaws.com%2Fpublic%2Fimages%2Fd98b2902-47a1-400c-bf05-260125d64029_1168x784.jpeg",
+      "podcast_url": null,
+      "podcast_duration": null,
+      "video_upload_id": null,
+      "videoUpload": null,
+      "podcastUpload": null,
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    }
+  ],
+  "nextCursor": "eyJwb3N0X2RhdGUiOiIyMDI2LTA3LTIxVDE5OjI5OjAzLjk5NDEzOVoifQ=="
+}

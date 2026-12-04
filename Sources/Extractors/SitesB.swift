@@ -1141,3 +1141,124 @@ public struct NineGagExtractor: SiteExtractor {
         return MediaInfo(id: pid, title: "9GAG \(pid)", site: "9GAG", webpageURL: url.absoluteString, formats: [MediaFormat(id: "mp4", url: mp4, ext: "mp4", proto: .http, vcodec: "avc1", acodec: "mp4a")])
     }
 }
+
+// MARK: - Substack
+
+public struct SubstackExtractor: SiteExtractor {
+    public var name: String { "Substack" }
+    public init() {}
+
+    public func matches(url: URL) -> Bool {
+        SubstackParser.route(url: url) != nil
+    }
+
+    public func extract(url: URL, client: HTTPClient) async throws -> MediaInfo {
+        guard let route = SubstackParser.route(url: url) else {
+            throw ExtractorError.unsupported(SubstackParser.unsupportedURLMessage)
+        }
+        switch route {
+        case .unsupported(let message):
+            throw ExtractorError.unsupported(message)
+
+        case .publication(let subdomain):
+            let listing: SubstackListingResult
+            do {
+                listing = try await SubstackParser.listPublication(
+                    subdomain: subdomain,
+                    fetchPage: { pageURL in
+                        let (data, _) = try await client.fetchData(url: pageURL, includeCookies: false)
+                        return data
+                    },
+                    delay: {
+                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                )
+            } catch let err as ExtractorError {
+                throw err
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw ExtractorError.notFound("Substack archive fetch failed: \(error.localizedDescription)")
+            }
+            switch listing {
+            case .ok(let info):
+                return info
+            case .noMedia:
+                throw ExtractorError.notFound(SubstackParser.noMediaPublicationMessage)
+            }
+
+        case .post(let subdomain, let slug):
+            let apiURL = SubstackParser.postAPIURL(subdomain: subdomain, slug: slug)
+            let (data, _) = try await client.fetchData(url: apiURL, includeCookies: false)
+            let parsed = SubstackParser.parsePost(
+                data: data,
+                origin: SubstackParser.origin(for: subdomain),
+                fallbackSlug: slug
+            )
+            return try await finalizePostResult(parsed, client: client)
+
+        case .byID(let id):
+            let apiURL = SubstackParser.byIDAPIURL(id: id)
+            let (data, _) = try await client.fetchData(url: apiURL, includeCookies: false)
+            switch SubstackParser.parseByID(data: data) {
+            case .resolved(_, let parsed):
+                return try await finalizePostResult(parsed, client: client)
+            case .invalid(let msg):
+                throw ExtractorError.notFound(msg)
+            }
+        }
+    }
+
+    private func finalizePostResult(_ result: SubstackPostResult, client: HTTPClient) async throws -> MediaInfo {
+        switch result {
+        case .subscribersOnly(let audience):
+            throw ExtractorError.unsupported(SubstackParser.subscribersOnlyMessage(audience: audience))
+        case .noMedia:
+            throw ExtractorError.notFound(SubstackParser.noMediaPostMessage)
+        case .invalid(let msg):
+            throw ExtractorError.notFound(msg)
+        case .media(var parsed):
+            var finalFormats: [MediaFormat] = []
+
+            if let hlsURL = parsed.hlsURL {
+                if let hlsFormats = try? await HLSEngine.extractFormats(client: client, playlistURL: hlsURL),
+                   !hlsFormats.isEmpty {
+                    finalFormats.append(contentsOf: hlsFormats)
+                }
+            }
+
+            var lastResolveError: Error?
+            for var fmt in parsed.info.formats {
+                do {
+                    let (_, resp) = try await client.fetchData(
+                        url: fmt.url,
+                        method: "GET",
+                        headers: ["Range": "bytes=0-0"],
+                        includeCookies: false
+                    )
+                    if (resp.statusCode == 200 || resp.statusCode == 206),
+                       let resolvedURL = resp.url?.absoluteString, !resolvedURL.isEmpty {
+                        fmt.url = resolvedURL
+                        finalFormats.append(fmt)
+                    } else {
+                        lastResolveError = HTTPError.status(resp.statusCode, fmt.url)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastResolveError = error
+                }
+            }
+
+            if finalFormats.isEmpty {
+                if let lastResolveError {
+                    throw lastResolveError
+                }
+                throw ExtractorError.notFound(SubstackParser.noMediaPostMessage)
+            }
+
+            parsed.info.formats = finalFormats
+            return parsed.info
+        }
+    }
+}

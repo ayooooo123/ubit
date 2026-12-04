@@ -72,6 +72,8 @@ Top-level JSON fields returned by `ubit info --json`:
 | `chapters` | `Chapter[]` | Timestamped chapters (`title`, `startTime`, `endTime`) |
 | `entries` | `PlaylistEntry[]` | Non-empty for playlists, channels, showcases, sets, and search results |
 
+For Substack, a publication URL lists its free video and audio posts as `entries`, and uBit refuses subscriber-only posts.
+
 ---
 
 ## 3. Streaming NDJSON Event Protocol (`ubit get --json`)

@@ -230,7 +230,7 @@ inline void print_llm_manifest() {
         "- `ubit list --json` — Return JSON array of library items.\n"
         "- `ubit subs [list|add <url>|remove <n>|check] [--json] [--quiet]` — Manage channel/playlist subscriptions.\n"
         "- `ubit settings [key [value]] [--json]` — Read or mutate persistent settings (`%s`).\n"
-        "- `ubit sites --json` — Return JSON array of 35 built-in site extractors.\n\n"
+        "- `ubit sites --json` — Return JSON array of 36 built-in site extractors.\n\n"
         "## High-Leverage Flags for Agents (`ubit get`)\n"
         "- `--json` — Emit NDJSON events: `start`, `info`, `progress`, `process`, `done`, `error`, `stopped`.\n"
         "- `--quiet` — Print ONLY saved absolute file paths to stdout.\n"
@@ -256,7 +256,7 @@ inline void print_main_help() {
         "  ubit list [--json]            Downloads across the app and CLI\n"
         "  ubit subs [add|remove|check]  Subscribe to channels and playlists\n"
         "  ubit settings [name [value]]  View or modify shared settings\n"
-        "  ubit sites [--json]           List all 35 built-in site extractors\n"
+        "  ubit sites [--json]           List all 36 built-in site extractors\n"
         "  ubit version\n"
         "  ubit --llms                   Print machine-readable contract for AI agents\n\n"
         "Exit codes: 0 done, 1 failed, 2 bad usage, 130 stopped with Ctrl-C (run again to resume).\n",

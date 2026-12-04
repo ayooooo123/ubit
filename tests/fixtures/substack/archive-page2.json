@@ -1,0 +1,155 @@
+{
+  "posts": [
+    {
+      "id": 207832241,
+      "slug": "wacky-woo-the-pendulum-swings",
+      "title": "Wacky Woo.  The Pendulum Swings.",
+      "subtitle": "Like London do...",
+      "description": "Like London do...",
+      "type": "newsletter",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-07-20T20:44:39.053Z",
+      "canonical_url": "https://clifhigh.substack.com/p/wacky-woo-the-pendulum-swings",
+      "cover_image": "https://substackcdn.com/image/youtube/w_728,c_limit/oOAua2F845c",
+      "podcast_url": null,
+      "podcast_duration": null,
+      "video_upload_id": null,
+      "videoUpload": null,
+      "podcastUpload": null,
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 201767542,
+      "slug": "the-formerly-pending-recent-now-emergent",
+      "title": "The formerly pending recent now emergent trend",
+      "subtitle": "Feeling a bit ephemeral these ‘days’?",
+      "description": "Feeling a bit ephemeral these ‘days’?",
+      "type": "newsletter",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-06-12T16:19:58.030Z",
+      "canonical_url": "https://clifhigh.substack.com/p/the-formerly-pending-recent-now-emergent",
+      "cover_image": null,
+      "podcast_url": null,
+      "podcast_duration": null,
+      "video_upload_id": null,
+      "videoUpload": null,
+      "podcastUpload": null,
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 201036101,
+      "slug": "deflation-and-the-obvious-way-out",
+      "title": "deflation and the obvious way out- reload audio fix",
+      "subtitle": "ramblings about currency and a moment of insight",
+      "description": "ramblings about currency and a moment of insight",
+      "type": "podcast",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-06-07T17:52:31.962Z",
+      "canonical_url": "https://clifhigh.substack.com/p/deflation-and-the-obvious-way-out",
+      "cover_image": "https://substack-video.s3.amazonaws.com/video_upload/post/201036101/5ca14373-44b5-44e6-96e3-c4f23076d7ed/transcoded-00001.png",
+      "podcast_url": "https://api.substack.com/api/v1/audio/upload/80a96555-23b8-4427-81c3-c427d4bae485/src",
+      "podcast_duration": 3185.4758,
+      "podcast_episode_image_url": "https://bucketeer-e05bbc84-baa3-437e-9518-adb32be77984.s3.amazonaws.com/public/images/06933ab5-3483-4055-9428-7ddcbb6022a4_3000x3000.png",
+      "video_upload_id": "5ca14373-44b5-44e6-96e3-c4f23076d7ed",
+      "videoUpload": {
+        "id": "5ca14373-44b5-44e6-96e3-c4f23076d7ed",
+        "name": "output.mp4",
+        "state": "transcoded",
+        "duration": 3185.5667,
+        "width": 1280,
+        "height": 720,
+        "media_type": "video",
+        "is_mux": true,
+        "transcription": null,
+        "extractedAudio": {
+          "id": "80a96555-23b8-4427-81c3-c427d4bae485",
+          "name": null,
+          "state": "transcoded",
+          "duration": 3185.4758,
+          "width": null,
+          "height": null,
+          "media_type": "audio",
+          "is_mux": null,
+          "transcription": {
+            "media_upload_id": "80a96555-23b8-4427-81c3-c427d4bae485",
+            "status": "transcribed",
+            "language": null,
+            "signed_captions": [
+              {
+                "language": "en",
+                "url": "https://substackcdn.com/video_upload/post/201036101/80a96555-23b8-4427-81c3-c427d4bae485/1780854705/en.vtt?Expires=1796861972&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+                "original": true
+              }
+            ]
+          }
+        }
+      },
+      "podcastUpload": {
+        "id": "80a96555-23b8-4427-81c3-c427d4bae485",
+        "name": null,
+        "state": "transcoded",
+        "duration": 3185.4758,
+        "width": null,
+        "height": null,
+        "media_type": "audio",
+        "is_mux": null,
+        "transcription": {
+          "media_upload_id": "80a96555-23b8-4427-81c3-c427d4bae485",
+          "status": "transcribed",
+          "language": null,
+          "signed_captions": [
+            {
+              "language": "en",
+              "url": "https://substackcdn.com/video_upload/post/201036101/80a96555-23b8-4427-81c3-c427d4bae485/1780854705/en.vtt?Expires=1796861972&Key-Pair-Id=APKAIVDA3NPSMPSPESQQ&Signature=REDACTED",
+              "original": true
+            }
+          ]
+        }
+      },
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    },
+    {
+      "id": 200913117,
+      "slug": "chatting-woo-with-you-know-whoheidis",
+      "title": "Chatting woo with you know who...Heidi's BFF.",
+      "subtitle": "We go deep into why YOU are SO strange!",
+      "description": "We go deep into why YOU are SO strange!",
+      "type": "newsletter",
+      "audience": "everyone",
+      "free_unlock_required": false,
+      "post_date": "2026-06-06T17:00:31.713Z",
+      "canonical_url": "https://clifhigh.substack.com/p/chatting-woo-with-you-know-whoheidis",
+      "cover_image": "https://substackcdn.com/image/youtube/w_728,c_limit/IjlBysU-Vj0",
+      "podcast_url": null,
+      "podcast_duration": null,
+      "video_upload_id": null,
+      "videoUpload": null,
+      "podcastUpload": null,
+      "publishedBylines": [
+        {
+          "name": "clif high",
+          "handle": "clifhigh"
+        }
+      ]
+    }
+  ],
+  "nextCursor": null
+}

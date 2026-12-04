@@ -10,10 +10,12 @@ public enum SubstackRoute: Equatable, Sendable {
 public struct SubstackParsedPost: Sendable {
     public var info: MediaInfo
     public var hlsURL: String?
+    public var mp4URL: String?
 
-    public init(info: MediaInfo, hlsURL: String?) {
+    public init(info: MediaInfo, hlsURL: String?, mp4URL: String? = nil) {
         self.info = info
         self.hlsURL = hlsURL
+        self.mp4URL = mp4URL
     }
 }
 
@@ -22,6 +24,22 @@ public enum SubstackPostResult: Sendable {
     case subscribersOnly(audience: String)
     case noMedia
     case invalid(String)
+}
+
+public enum SubstackFinalizeResult: Sendable {
+    case ok(MediaInfo)
+    case unsupported(String)
+    case error(String)
+}
+
+public struct SubstackParserError: LocalizedError, Equatable, Sendable {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
 }
 
 public enum SubstackByIDResult: Sendable {
@@ -39,10 +57,64 @@ public enum SubstackParser {
         "Unsupported Substack URL. Supported forms are post URLs (https://<sub>.substack.com/p/<slug>) and publication listings (https://<sub>.substack.com/archive)."
     public static let noMediaPostMessage = "This Substack post has no video or audio."
     public static let noMediaPublicationMessage = "This Substack publication has no free video or audio posts."
+    public static let invalidPostJSONMessage = "Could not parse Substack post JSON."
+    public static let invalidByIDJSONMessage = "Could not parse Substack by-id response."
+    public static let invalidArchiveJSONMessage = "Could not parse Substack archive JSON."
 
     public static func subscribersOnlyMessage(audience: String) -> String {
         let shown = audience.isEmpty ? "unknown" : audience
         return "This Substack post is for subscribers only (audience: \(shown)). uBit downloads free posts only."
+    }
+
+    public static func pageLimitMessage(maxPages: Int) -> String {
+        "Substack archive listing stopped after \(maxPages) pages."
+    }
+
+    public static func isSubstackHost(_ rawURL: String) -> Bool {
+        guard let host = URL(string: rawURL)?.host?.lowercased(), !host.isEmpty else { return false }
+        return host == "substack.com" || host.hasSuffix(".substack.com")
+    }
+
+    public static func isValidSubdomain(_ raw: String) -> Bool {
+        let s = raw.lowercased()
+        let bytes = Array(s.utf8)
+        guard !bytes.isEmpty, bytes.count <= 63 else { return false }
+        if s == "www" || s == "api" || s == "open" { return false }
+        func isAlphaNum(_ b: UInt8) -> Bool {
+            (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        }
+        guard isAlphaNum(bytes.first!), isAlphaNum(bytes.last!) else { return false }
+        for b in bytes {
+            if !(isAlphaNum(b) || b == 45) { return false }
+        }
+        return true
+    }
+
+    public static func isValidSlug(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard !bytes.isEmpty, bytes.count <= 255 else { return false }
+        for b in bytes {
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+            if !ok { return false }
+        }
+        return true
+    }
+
+    public static func isFreePost(_ post: [String: Any]) -> Bool {
+        guard let audience = trimmedNonEmpty(post["audience"]), audience == "everyone" else {
+            return false
+        }
+        guard let unlock = post["free_unlock_required"] else {
+            return true
+        }
+        if unlock is NSNull {
+            return true
+        }
+        if let n = unlock as? NSNumber {
+            guard isNSBoolean(n) else { return false }
+            return !n.boolValue
+        }
+        return false
     }
 
     public static func origin(for subdomain: String) -> String {
@@ -75,7 +147,8 @@ public enum SubstackParser {
 
     public static func route(url: URL) -> SubstackRoute? {
         guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
-        let segments = url.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? url.path
+        let segments = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
 
         if host == "api.substack.com" {
             return nil
@@ -98,12 +171,14 @@ public enum SubstackParser {
         }
 
         if host == "open.substack.com" {
-            if segments.count >= 4,
+            if segments.count >= 3,
                segments[0].lowercased() == "pub",
-               !segments[1].isEmpty,
-               segments[2].lowercased() == "p",
-               !segments[3].isEmpty {
-                return .post(subdomain: segments[1].lowercased(), slug: segments[3])
+               segments[2].lowercased() == "p" {
+                let sub = segments[1].lowercased()
+                if segments.count >= 4, isValidSubdomain(sub), isValidSlug(segments[3]) {
+                    return .post(subdomain: sub, slug: segments[3])
+                }
+                return .unsupported(unsupportedURLMessage)
             }
             return nil
         }
@@ -111,7 +186,9 @@ public enum SubstackParser {
         let suffix = ".substack.com"
         guard host.hasSuffix(suffix) else { return nil }
         let sub = String(host.dropLast(suffix.count))
-        guard !sub.isEmpty, !sub.contains(".") else { return nil }
+        guard isValidSubdomain(sub) else {
+            return .unsupported(unsupportedURLMessage)
+        }
 
         if segments.isEmpty {
             return .publication(subdomain: sub)
@@ -122,25 +199,27 @@ public enum SubstackParser {
                 return .publication(subdomain: sub)
             }
         }
-        if segments.count >= 2, segments[0].lowercased() == "p", !segments[1].isEmpty {
-            return .post(subdomain: sub, slug: segments[1])
+        if segments.count >= 2, segments[0].lowercased() == "p" {
+            if isValidSlug(segments[1]) {
+                return .post(subdomain: sub, slug: segments[1])
+            }
+            return .unsupported(unsupportedURLMessage)
         }
         return .unsupported(unsupportedURLMessage)
     }
 
     public static func parsePost(data: Data, origin: String, fallbackSlug: String? = nil) -> SubstackPostResult {
         guard let obj = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any] else {
-            return .invalid("Could not parse Substack post JSON.")
+            return .invalid(invalidPostJSONMessage)
         }
         return parsePostObject(obj, origin: origin, fallbackSlug: fallbackSlug)
     }
 
     public static func parsePostObject(_ post: [String: Any], origin: String, fallbackSlug: String? = nil) -> SubstackPostResult {
-        // 1. Free gate first: allow only audience == "everyone" and free_unlock_required != true.
-        let audience = trimmedNonEmpty(post["audience"]) ?? ""
-        let freeUnlockRequired = boolValue(post["free_unlock_required"])
-        if audience != "everyone" || freeUnlockRequired {
-            return .subscribersOnly(audience: audience.isEmpty ? "unknown" : audience)
+        // 1. Free gate first: fail-closed check.
+        if !isFreePost(post) {
+            let audience = trimmedNonEmpty(post["audience"]) ?? "unknown"
+            return .subscribersOnly(audience: audience)
         }
 
         let videoUpload = post["videoUpload"] as? [String: Any]
@@ -148,21 +227,12 @@ public enum SubstackParser {
 
         var formats: [MediaFormat] = []
         var hlsURL: String? = nil
+        var mp4URL: String? = nil
 
         // 2. Video (when videoUpload.id or video_upload_id is set, and videoUpload.state is absent or "transcoded").
         if let videoID = extractReadyVideoID(post: post, videoUpload: videoUpload) {
             hlsURL = "\(origin)/api/v1/video/upload/\(videoID)/src?type=hls"
-            let mp4URL = "\(origin)/api/v1/video/upload/\(videoID)/src?type=mp4"
-            formats.append(MediaFormat(
-                id: "mp4",
-                url: mp4URL,
-                ext: "mp4",
-                proto: .http,
-                vcodec: "avc1",
-                acodec: "mp4a",
-                width: positiveInt(videoUpload?["width"]),
-                height: positiveInt(videoUpload?["height"])
-            ))
+            mp4URL = "\(origin)/api/v1/video/upload/\(videoID)/src?type=mp4"
         }
 
         // 3. Audio (when podcast_url is non-empty).
@@ -178,7 +248,7 @@ public enum SubstackParser {
         }
 
         // 5. Neither video nor audio.
-        if formats.isEmpty && hlsURL == nil {
+        if formats.isEmpty && hlsURL == nil && mp4URL == nil {
             return .noMedia
         }
 
@@ -210,20 +280,26 @@ public enum SubstackParser {
             formats: formats,
             subtitles: subtitles
         )
-        return .media(SubstackParsedPost(info: info, hlsURL: hlsURL))
+        return .media(SubstackParsedPost(info: info, hlsURL: hlsURL, mp4URL: mp4URL))
     }
 
     public static func parseByID(data: Data) -> SubstackByIDResult {
         guard let root = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any],
               let post = root["post"] as? [String: Any] else {
-            return .invalid("Could not parse Substack by-id response.")
+            return .invalid(invalidByIDJSONMessage)
         }
         let pub = root["publication"] as? [String: Any]
-        var subdomain = nonEmptyString(pub?["subdomain"])?.lowercased()
-        if subdomain == nil, let canonical = nonEmptyString(post["canonical_url"]), let curl = URL(string: canonical) {
+        var subdomain: String? = nil
+        if let rawSub = trimmedNonEmpty(pub?["subdomain"]) {
+            let candidate = rawSub.lowercased()
+            guard isValidSubdomain(candidate) else {
+                return .invalid("Substack by-id response has invalid publication subdomain.")
+            }
+            subdomain = candidate
+        } else if let canonical = nonEmptyString(post["canonical_url"]), let curl = URL(string: canonical) {
             if let host = curl.host?.lowercased(), host.hasSuffix(".substack.com") {
                 let candidate = String(host.dropLast(".substack.com".count))
-                if !candidate.isEmpty && !candidate.contains(".") && !["www", "api", "open"].contains(candidate) {
+                if isValidSubdomain(candidate) {
                     subdomain = candidate
                 }
             }
@@ -235,8 +311,90 @@ public enum SubstackParser {
         return .resolved(subdomain: sub, result: postResult)
     }
 
+    public static func finalizePost(
+        _ result: SubstackPostResult,
+        resolve: (String) async throws -> String,
+        hlsFormats: (String) async throws -> [MediaFormat]
+    ) async throws -> SubstackFinalizeResult {
+        switch result {
+        case .subscribersOnly(let audience):
+            return .unsupported(subscribersOnlyMessage(audience: audience))
+        case .noMedia:
+            return .error(noMediaPostMessage)
+        case .invalid(let msg):
+            return .error(msg)
+        case .media(var parsed):
+            var finalFormats: [MediaFormat] = []
+            var lastError: String? = nil
+            var gotHLS = false
+
+            if let hlsURL = parsed.hlsURL {
+                do {
+                    let resolvedHLS = try await resolve(hlsURL)
+                    if !resolvedHLS.isEmpty {
+                        let fmts = try await hlsFormats(resolvedHLS)
+                        if !fmts.isEmpty {
+                            finalFormats.append(contentsOf: fmts)
+                            gotHLS = true
+                        }
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+
+            if !gotHLS, let mp4URL = parsed.mp4URL {
+                do {
+                    let resolvedMP4 = try await resolve(mp4URL)
+                    if !resolvedMP4.isEmpty {
+                        finalFormats.append(MediaFormat(
+                            id: "mp4",
+                            url: resolvedMP4,
+                            ext: "mp4",
+                            proto: .http,
+                            vcodec: "avc1",
+                            acodec: "mp4a"
+                        ))
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+
+            for var fmt in parsed.info.formats {
+                do {
+                    let resolvedURL = try await resolve(fmt.url)
+                    if !resolvedURL.isEmpty {
+                        fmt.url = resolvedURL
+                        finalFormats.append(fmt)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+
+            if finalFormats.isEmpty {
+                return .error(lastError ?? noMediaPostMessage)
+            }
+
+            parsed.info.formats = finalFormats
+            return .ok(parsed.info)
+        }
+    }
+
     public static func parseArchivePage(data: Data) throws -> (posts: [[String: Any]], nextCursor: String?) {
-        let parsed = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        } catch {
+            throw SubstackParserError(invalidArchiveJSONMessage)
+        }
         if let arr = parsed as? [[String: Any]] {
             return (arr, nil)
         }
@@ -245,24 +403,24 @@ public enum SubstackParser {
         }
         if let dict = parsed as? [String: Any] {
             guard let rawPosts = dict["posts"] as? [Any] else {
-                throw NSError(domain: "SubstackParser", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Substack archive response missing posts array."
-                ])
+                throw SubstackParserError("Substack archive response missing posts array.")
             }
             let posts = rawPosts.compactMap { $0 as? [String: Any] }
             let nextCursor = nonEmptyString(dict["nextCursor"])
             return (posts, nextCursor)
         }
-        throw NSError(domain: "SubstackParser", code: 2, userInfo: [
-            NSLocalizedDescriptionKey: "Unexpected Substack archive JSON format."
-        ])
+        throw SubstackParserError("Unexpected Substack archive JSON format.")
     }
 
     public static func listPublication(
         subdomain: String,
+        maxPages: Int = 2000,
         fetchPage: (String) async throws -> Data,
         delay: () async throws -> Void
     ) async throws -> SubstackListingResult {
+        if maxPages <= 0 {
+            throw SubstackParserError(pageLimitMessage(maxPages: maxPages))
+        }
         let sub = subdomain.lowercased()
         let baseOrigin = origin(for: sub)
         var entries: [PlaylistEntry] = []
@@ -290,6 +448,9 @@ public enum SubstackParser {
             pageIndex += 1
             guard let next = nextCursor, !next.isEmpty else { break }
             guard seenCursors.insert(next).inserted else { break }
+            if pageIndex >= maxPages {
+                throw SubstackParserError(pageLimitMessage(maxPages: maxPages))
+            }
             cursor = next
         }
 
@@ -312,8 +473,7 @@ public enum SubstackParser {
     // MARK: - Helpers
 
     private static func parseArchiveEntry(_ post: [String: Any], origin: String) -> PlaylistEntry? {
-        let audience = trimmedNonEmpty(post["audience"]) ?? ""
-        if audience != "everyone" || boolValue(post["free_unlock_required"]) {
+        guard isFreePost(post) else {
             return nil
         }
 
@@ -322,7 +482,7 @@ public enum SubstackParser {
         let hasAudio = nonEmptyString(post["podcast_url"]) != nil
         guard hasVideo || hasAudio else { return nil }
 
-        guard let slug = nonEmptyString(post["slug"]) else { return nil }
+        guard let slug = nonEmptyString(post["slug"]), isValidSlug(slug) else { return nil }
         let id = stringID(post["id"]) ?? slug
         let title = trimmedNonEmpty(post["title"]) ?? slug
         let url = "\(origin)/p/\(slug)"
@@ -411,28 +571,12 @@ public enum SubstackParser {
         CFGetTypeID(n) == CFBooleanGetTypeID()
     }
 
-    private static func boolValue(_ value: Any?) -> Bool {
-        if let n = value as? NSNumber, isNSBoolean(n) {
-            return n.boolValue
-        }
-        if let b = value as? Bool {
-            return b
-        }
-        return false
-    }
-
     private static func stringID(_ value: Any?) -> String? {
         if let s = trimmedNonEmpty(value) { return s }
         if let n = value as? NSNumber, !isNSBoolean(n) {
             return String(n.int64Value)
         }
         return nil
-    }
-
-    private static func positiveInt(_ value: Any?) -> Int? {
-        guard let n = value as? NSNumber, !isNSBoolean(n) else { return nil }
-        let i = n.intValue
-        return i > 0 ? i : nil
     }
 
     private static func positiveDouble(_ value: Any?) -> Double? {

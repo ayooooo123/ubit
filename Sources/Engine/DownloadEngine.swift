@@ -264,7 +264,7 @@ public final class DownloadEngine: @unchecked Sendable {
 
         let client = makeClient(settings: settings, options: options)
         var info: MediaInfo
-        if let pre = preExtracted, !pre.formats.isEmpty {
+        if let pre = preExtracted, (!pre.formats.isEmpty || (options.subsOnly && !pre.subtitles.isEmpty)) {
             info = pre
         } else {
             info = try await ExtractorRegistry.extract(url: url, client: client)

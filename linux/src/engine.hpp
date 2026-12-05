@@ -265,7 +265,7 @@ inline fs::path download_single_item(
     HTTPClient client = make_http_client(settings, opts, cfg_root);
 #endif
     if (cancel_flag.load()) throw InterruptedException();
-    MediaInfo info = (pre_extracted && !pre_extracted->formats.empty()) ? *pre_extracted : ExtractorRegistry::extract(url, client);
+    MediaInfo info = (pre_extracted && (!pre_extracted->formats.empty() || (opts.subs_only && !pre_extracted->subtitles.empty()))) ? *pre_extracted : ExtractorRegistry::extract(url, client);
     if (cancel_flag.load()) throw InterruptedException();
     if (info.is_drm && info.formats.empty()) throw std::runtime_error("This media is protected by DRM and can't be downloaded.");
     if (!opts.custom_title.empty()) info.title = opts.custom_title;

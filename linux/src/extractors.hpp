@@ -2468,7 +2468,7 @@ public:
              {{"deviceMake","Samsung"},{"deviceModel","UKS9800"},{"osName","Tizen"},{"osVersion","2.4.0"}}, true},
         };
 
-        Json chosen_resp;
+        Json chosen_resp, fallback_resp;
         std::vector<MediaFormat> chosen_fmts;
         std::string hls_manifest, hls_ua, last_reason;
         bool detected_live = false;
@@ -2489,6 +2489,9 @@ public:
             Json resp = call_player(client, vid, prof, visitor_data);
             if (!resp.is_obj()) continue;
             std::string st = resp["playabilityStatus"]["status"].str();
+            if (st == "OK" && resp.has("videoDetails") && !fallback_resp.is_obj()) {
+                fallback_resp = resp;
+            }
             if (st != "OK" && !resp.has("streamingData")) {
                 std::string r = resp["playabilityStatus"]["reason"].str();
                 if (!r.empty()) last_reason = r;
@@ -2598,10 +2601,10 @@ public:
             }
         }
 
-        const Json& meta_r = chosen_resp.is_obj() ? chosen_resp : watch_ipr;
+        const Json& meta_r = chosen_resp.is_obj() ? chosen_resp : (watch_ipr.is_obj() ? watch_ipr : fallback_resp);
         if (!meta_r.is_obj()) throw std::runtime_error("YouTube player request failed");
 
-        const Json& vd = meta_r.has("videoDetails") ? meta_r["videoDetails"] : watch_ipr["videoDetails"];
+        const Json& vd = meta_r.has("videoDetails") ? meta_r["videoDetails"] : (watch_ipr.has("videoDetails") ? watch_ipr["videoDetails"] : fallback_resp["videoDetails"]);
         const Json& mf_r = watch_ipr.has("microformat") ? watch_ipr["microformat"]["playerMicroformatRenderer"] : meta_r["microformat"]["playerMicroformatRenderer"];
 
         MediaInfo info;
@@ -2626,7 +2629,6 @@ public:
                 for (auto& hf : hfmts) { hf.is_live = info.is_live; info.formats.push_back(std::move(hf)); }
             }
         }
-        if (info.formats.empty()) throw std::runtime_error("YouTube: " + (last_reason.empty() ? "No playable non-DRM streams" : last_reason));
 
         auto parse_captions = [](const Json& src) -> std::vector<SubtitleTrack> {
             std::vector<SubtitleTrack> out;
@@ -2653,7 +2655,7 @@ public:
             return true;
         };
 
-        info.subtitles = parse_captions(chosen_resp);
+        info.subtitles = parse_captions(chosen_resp.is_obj() ? chosen_resp : fallback_resp);
         if (all_xpe(info.subtitles)) {
             auto watch_subs = parse_captions(watch_ipr);
             if (!all_xpe(watch_subs)) {
@@ -2664,6 +2666,9 @@ public:
                 if (!ios_subs.empty()) info.subtitles = std::move(ios_subs);
                 else if (info.subtitles.empty()) info.subtitles = std::move(watch_subs);
             }
+        }
+        if (info.formats.empty() && info.subtitles.empty()) {
+            throw std::runtime_error("YouTube: " + (last_reason.empty() ? "No playable non-DRM streams" : last_reason));
         }
         info.chapters = SponsorAndSubs::chapters_from_description(info.description, info.duration);
         return info;

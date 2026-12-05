@@ -198,6 +198,8 @@ public struct YouTubeExtractor: SiteExtractor {
         ]
 
         var chosenResp: [String: Any]?
+        var fallbackResp: [String: Any]?
+        var fallbackMicro: [String: Any]?
         var chosenFormats: [MediaFormat] = []
         var chosenHLSManifest: String? = (watchCtx.playerResponse?["streamingData"] as? [String: Any])?["hlsManifestUrl"] as? String
         var chosenHLSUA: String = Self.visionOSProfile.userAgent
@@ -217,7 +219,13 @@ public struct YouTubeExtractor: SiteExtractor {
                 client: client
             ) else { continue }
 
+            if let m = (resp["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any], fallbackMicro == nil {
+                fallbackMicro = m
+            }
             let pStatus = (resp["playabilityStatus"] as? [String: Any])?["status"] as? String ?? ""
+            if pStatus == "OK" && resp["videoDetails"] != nil && fallbackResp == nil {
+                fallbackResp = resp
+            }
             if pStatus != "OK" && resp["streamingData"] == nil {
                 if let r = (resp["playabilityStatus"] as? [String: Any])?["reason"] as? String {
                     lastReason = r
@@ -343,22 +351,24 @@ public struct YouTubeExtractor: SiteExtractor {
             }
         }
 
-        let metaResp = chosenResp ?? watchCtx.playerResponse
+        let metaResp = chosenResp ?? watchCtx.playerResponse ?? fallbackResp
         guard let resp = metaResp else {
             throw ExtractorError.notFound("YouTube player request failed for \(videoID).")
         }
 
         let details = (resp["videoDetails"] as? [String: Any])
             ?? (watchCtx.playerResponse?["videoDetails"] as? [String: Any])
+            ?? (fallbackResp?["videoDetails"] as? [String: Any])
             ?? [:]
         let micro = ((watchCtx.playerResponse?["microformat"] ?? resp["microformat"]) as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
+            ?? fallbackMicro
 
         let title = (details["title"] as? String) ?? videoID
         let author = (details["author"] as? String)
         let description = (details["shortDescription"] as? String) ?? ((micro?["description"] as? [String: Any])?["simpleText"] as? String)
         let duration = (details["lengthSeconds"] as? String).flatMap(Double.init)
         let isLive = detectedLive || ((details["isLiveContent"] as? Bool == true) && ((details["isLive"] as? Bool == true) || duration == 0))
-        let uploadDate = (micro?["publishDate"] as? String).map { String($0.prefix(10)) }
+        let uploadDate = ((micro?["publishDate"] as? String) ?? (micro?["uploadDate"] as? String)).map { String($0.prefix(10)) }
         let thumb = "https://i.ytimg.com/vi/\(videoID)/maxresdefault.jpg"
 
         var formats: [MediaFormat] = []
@@ -382,13 +392,6 @@ public struct YouTubeExtractor: SiteExtractor {
             }
         }
 
-        if formats.isEmpty {
-            if let r = lastReason, r.lowercased().contains("sign in") {
-                throw ExtractorError.loginRequired("YouTube")
-            }
-            throw ExtractorError.notFound("YouTube: \(lastReason ?? "No playable non-DRM streams returned")")
-        }
-
         // Subtitles: prefer non-xpe caption tracks (WEB watch-page `exp=xpe` URLs return 0 bytes without a PO token; IOS returns clean WebVTT).
         func parseCaptionTracks(from source: [String: Any]?) -> [SubtitleTrack] {
             guard let tracklist = ((source?["captions"] as? [String: Any])?["playerCaptionsTracklistRenderer"] as? [String: Any])?["captionTracks"] as? [[String: Any]] else {
@@ -409,7 +412,7 @@ public struct YouTubeExtractor: SiteExtractor {
             return out
         }
 
-        var subtitles = parseCaptionTracks(from: chosenResp)
+        var subtitles = parseCaptionTracks(from: chosenResp ?? fallbackResp)
         if subtitles.isEmpty || subtitles.allSatisfy({ $0.url.contains("exp=xpe") }) {
             let watchSubs = parseCaptionTracks(from: watchCtx.playerResponse)
             if !watchSubs.isEmpty && !watchSubs.allSatisfy({ $0.url.contains("exp=xpe") }) {
@@ -425,6 +428,13 @@ public struct YouTubeExtractor: SiteExtractor {
                     subtitles = watchSubs
                 }
             }
+        }
+
+        if formats.isEmpty && subtitles.isEmpty {
+            if let r = lastReason, r.lowercased().contains("sign in") {
+                throw ExtractorError.loginRequired("YouTube")
+            }
+            throw ExtractorError.notFound("YouTube: \(lastReason ?? "No playable non-DRM streams returned")")
         }
 
         let chapters = SponsorAndSubtitles.chaptersFromDescription(description, totalDuration: duration)

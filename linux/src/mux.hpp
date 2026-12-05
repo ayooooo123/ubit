@@ -2076,6 +2076,7 @@ public:
 
     static std::vector<MediaFormat> extract_formats(const HTTPClient& client, const std::string& pl_url, const std::map<std::string, std::string>& hdrs = {}, const std::string& pfx = "hls") {
         auto resp = client.fetch(pl_url, "GET", hdrs);
+        if (resp.status == 429) throw RateLimitException("HTTP 429 (rate limited)");
         if (resp.status < 200 || resp.status >= 300) return {};
         std::string txt = resp.text();
         ParsedURL base = ParsedURL::parse(resp.final_url.empty() ? pl_url : resp.final_url);

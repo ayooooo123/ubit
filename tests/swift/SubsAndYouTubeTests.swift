@@ -24,16 +24,23 @@ private func makePlayerResp(
     status: String = "OK",
     captions: [[String: Any]] = [],
     formats: [[String: Any]] = [],
+    hlsManifestUrl: String? = nil,
+    isLive: Bool = false,
     publishDate: String? = "2024-06-01"
 ) -> [String: Any] {
+    var vd: [String: Any] = [
+        "videoId": "dQw4w9WgXcQ",
+        "title": title,
+        "author": "Sample Author",
+        "lengthSeconds": isLive ? "0" : "120",
+    ]
+    if isLive {
+        vd["isLiveContent"] = true
+        vd["isLive"] = true
+    }
     var r: [String: Any] = [
         "playabilityStatus": ["status": status],
-        "videoDetails": [
-            "videoId": "dQw4w9WgXcQ",
-            "title": title,
-            "author": "Sample Author",
-            "lengthSeconds": "120",
-        ],
+        "videoDetails": vd,
     ]
     if let publishDate {
         r["microformat"] = ["playerMicroformatRenderer": ["publishDate": publishDate]]
@@ -41,9 +48,10 @@ private func makePlayerResp(
     if !captions.isEmpty {
         r["captions"] = ["playerCaptionsTracklistRenderer": ["captionTracks": captions]]
     }
-    if !formats.isEmpty {
-        r["streamingData"] = ["adaptiveFormats": formats]
-    }
+    var sd: [String: Any] = [:]
+    if !formats.isEmpty { sd["adaptiveFormats"] = formats }
+    if let hlsManifestUrl { sd["hlsManifestUrl"] = hlsManifestUrl }
+    if !sd.isEmpty { r["streamingData"] = sd }
     return r
 }
 
@@ -257,9 +265,84 @@ struct SubsAndYouTubeTests {
             } catch {
                 expect(false, "unexpected error on watch 429: \(error)")
             }
+
+            // Terminal media range 429 stops immediately without switching profiles (1 player POST, 1 range GET)
+            do {
+                var rangePlayerCalls: [String] = []
+                var rangeTailCalls = 0
+                let sampleFmt: [String: Any] = ["itag": 140, "url": "https://media.example.test/a.m4a", "mimeType": "audio/mp4", "contentLength": "3000000"]
+                do {
+                    _ = try await YouTubeExtractor.extractVideoWithDeps(
+                        videoID: "dQw4w9WgXcQ",
+                        subsOnly: false,
+                        fetchWatch: { YouTubeExtractor.WatchContext(visitorData: "CgtTEST", playerResponse: nil) },
+                        callPlayer: { prof, _, _ in
+                            rangePlayerCalls.append(prof.name)
+                            return makePlayerResp(formats: [sampleFmt])
+                        },
+                        verifyTail: { _, _, _ in
+                            rangeTailCalls += 1
+                            throw HTTPError.rateLimited("https://media.example.test/a.m4a", 120)
+                        },
+                        extractHLS: { _, _ in [] }
+                    )
+                    expect(false, "expected media range 429 to throw")
+                } catch ExtractorError.rateLimited {
+                    expect(rangePlayerCalls == ["VISIONOS"], "range 429 stopped after 1 player POST without switching profiles: \(rangePlayerCalls)")
+                    expect(rangeTailCalls == 1, "range 429 stopped after 1 range GET: got \(rangeTailCalls)")
+                } catch {
+                    expect(false, "unexpected error on range 429: \(error)")
+                }
+            }
+
+            // Terminal HLS 429 stops immediately before IOS fallback (both VOD-HLS and live-HLS branches)
+            for isLiveCase in [false, true] {
+                var hlsPlayerCalls: [String] = []
+                var hlsCalls = 0
+                do {
+                    _ = try await YouTubeExtractor.extractVideoWithDeps(
+                        videoID: "dQw4w9WgXcQ",
+                        subsOnly: false,
+                        fetchWatch: { YouTubeExtractor.WatchContext(visitorData: "CgtTEST", playerResponse: nil) },
+                        callPlayer: { prof, _, _ in
+                            hlsPlayerCalls.append(prof.name)
+                            return makePlayerResp(
+                                captions: [makeCaptionTrackDict(lang: "en", url: "https://captions.example.test/t?exp=xpe", isAuto: false)],
+                                hlsManifestUrl: "https://manifest.example.test/master.m3u8",
+                                isLive: isLiveCase
+                            )
+                        },
+                        verifyTail: { _, _, _ in false },
+                        extractHLS: { _, _ in
+                            hlsCalls += 1
+                            throw HTTPError.rateLimited("https://manifest.example.test/master.m3u8", 120)
+                        }
+                    )
+                    expect(false, "expected HLS 429 (isLive=\(isLiveCase)) to throw")
+                } catch ExtractorError.rateLimited {
+                    expect(hlsPlayerCalls == ["VISIONOS"], "HLS 429 (isLive=\(isLiveCase)) stopped before IOS fallback: \(hlsPlayerCalls)")
+                    expect(hlsCalls == 1, "HLS 429 (isLive=\(isLiveCase)) made 1 HLS fetch: got \(hlsCalls)")
+                } catch {
+                    expect(false, "unexpected error on HLS 429 (isLive=\(isLiveCase)): \(error)")
+                }
+            }
+
+            // Oversized Retry-After formatting never traps
+            let hugeHeader = "99999999999999999999"
+            let hugeParsed = HTTPClient.parseRetryAfter(hugeHeader, now: fixedNow)
+            expect(hugeParsed != nil && hugeParsed!.isFinite && hugeParsed! > 60, "huge Retry-After parsed as finite double")
+            expect(HTTPClient.retryDelay(statusCode: 429, retryAfterHeader: hugeHeader, attempt: 0, maxRetryAfter: 60, now: fixedNow) == nil, "huge Retry-After does not retry")
+            for badVal in [hugeParsed!, Double(Int.max), Double.greatestFiniteMagnitude] {
+                let desc = HTTPError.rateLimited("https://example.test/v", badVal).errorDescription ?? ""
+                expect(desc.contains("HTTP 429") && desc.contains("retry after") && desc.contains("example.test"), "formatted oversized Retry-After safely: \(desc)")
+            }
+            for nonFinite in [Double.infinity, Double.nan] {
+                let desc = HTTPError.rateLimited("https://example.test/v", nonFinite).errorDescription ?? ""
+                expect(desc.contains("HTTP 429") && !desc.contains("retry after"), "non-finite Retry-After omits seconds safely: \(desc)")
+            }
         }
 
-        // 5. Subtitle human-over-auto selection, collision safety, and unwritable info-json error (Finding #5)
+        // 5. Subtitle usability + human-over-auto selection, collision safety, and existing sidecars (Finding #5 + Round 2 #2/#5)
         do {
             let tracks = [
                 SubtitleTrack(lang: "en", name: "English (auto)", url: "https://example.test/auto.vtt", ext: "vtt", isAutoGenerated: true),
@@ -271,6 +354,30 @@ struct SubsAndYouTubeTests {
             expect(chosen.count == 1, "one track per language")
             expect(chosen.first?.isAutoGenerated == false && chosen.first?.url == "https://example.test/human.vtt", "human track beats auto track regardless of order")
 
+            // Final subtitle selection prefers usable IOS auto-caption over blocked (exp=xpe) human caption
+            let watchBlockedHuman = makePlayerResp(
+                captions: [makeCaptionTrackDict(lang: "en", url: "https://captions.example.test/t?v=1&exp=xpe", isAuto: false)]
+            )
+            let iosUsableAuto = makePlayerResp(
+                captions: [makeCaptionTrackDict(lang: "en", url: "https://captions.example.test/t?v=1&exp=xpo", isAuto: true)]
+            )
+            let extractedMixed = try await YouTubeExtractor.extractVideoWithDeps(
+                videoID: "dQw4w9WgXcQ",
+                subsOnly: true,
+                fetchWatch: { YouTubeExtractor.WatchContext(visitorData: "CgtTEST", playerResponse: watchBlockedHuman) },
+                callPlayer: { _, _, _ in iosUsableAuto },
+                verifyTail: { _, _, _ in false },
+                extractHLS: { _, _ in [] }
+            )
+            let finalChosen = DownloadEngine.chooseSubtitles(available: extractedMixed.subtitles, langSpec: "en")
+            expect(finalChosen.count == 1, "one final en subtitle chosen")
+            expect(finalChosen.first?.url.contains("exp=xpo") == true, "usable IOS auto track beats blocked xpe human track")
+            expect(finalChosen.first?.isAutoGenerated == true, "chosen usable track is IOS auto track")
+
+            // Reverse order check too
+            let revChosen = DownloadEngine.chooseSubtitles(available: extractedMixed.subtitles.reversed(), langSpec: "en")
+            expect(revChosen.first?.url.contains("exp=xpo") == true, "usable auto beats blocked human in reverse order too")
+
             let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ubit-subs-test-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -280,13 +387,64 @@ struct SubsAndYouTubeTests {
             let resolved = DownloadEngine.resolveSubsOnlyStem(baseStemURL: baseStem, langs: ["en"], includeInfoJSON: true)
             expect(resolved.lastPathComponent == "sample (2)", "collision avoids overwriting existing VTT: got \(resolved.lastPathComponent)")
 
+            // Normal download stem resolution must avoid colliding with existing sidecars even when no media file exists
+            let normalMedia = tmpDir.appendingPathComponent("onlysidecar.mp4")
+            let existingInfoURL = URL(fileURLWithPath: "\(tmpDir.appendingPathComponent("onlysidecar").path).info.json")
+            try "{\"existing\":true}".write(to: existingInfoURL, atomically: true, encoding: .utf8)
+            let resolvedNormalInfo = DownloadEngine.resolveDownloadURL(
+                baseMediaURL: normalMedia,
+                subtitleLangs: [],
+                includeInfoJSON: true
+            )
+            expect(resolvedNormalInfo.lastPathComponent == "onlysidecar (2).mp4", "normal download avoids overwriting existing .info.json: got \(resolvedNormalInfo.lastPathComponent)")
+
+            let resolvedNormalNoInfo = DownloadEngine.resolveDownloadURL(
+                baseMediaURL: normalMedia,
+                subtitleLangs: [],
+                includeInfoJSON: false
+            )
+            expect(resolvedNormalNoInfo.lastPathComponent == "onlysidecar.mp4", "normal download without --info-json keeps unused media stem")
+
+            let resolvedNormalSub = DownloadEngine.resolveDownloadURL(
+                baseMediaURL: tmpDir.appendingPathComponent("sample.mp4"),
+                subtitleLangs: ["en"],
+                includeInfoJSON: false
+            )
+            expect(resolvedNormalSub.lastPathComponent == "sample (2).mp4", "normal download with --sub-files avoids existing .vtt sidecar: got \(resolvedNormalSub.lastPathComponent)")
+
+            // Direct writeSidecarInfoJSON refuses to overwrite an existing .info.json
+            let sampleInfo = MediaInfo(id: "id1", title: "Sample", site: "YouTube", webpageURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            var existingOverwriteThrew = false
+            do {
+                try DownloadEngine.writeSidecarInfoJSON(
+                    info: sampleInfo,
+                    stemPath: tmpDir.appendingPathComponent("onlysidecar").path,
+                    mediaURL: nil,
+                    writtenSubs: []
+                )
+            } catch {
+                existingOverwriteThrew = true
+            }
+            expect(existingOverwriteThrew, "writeSidecarInfoJSON refuses to overwrite existing .info.json")
+            let preserved = try String(contentsOf: existingInfoURL, encoding: .utf8)
+            expect(preserved == "{\"existing\":true}", "existing .info.json content preserved untouched")
+
+            // Fresh stem succeeds with writeSidecarInfoJSON
+            try DownloadEngine.writeSidecarInfoJSON(
+                info: sampleInfo,
+                stemPath: tmpDir.appendingPathComponent("fresh").path,
+                mediaURL: nil,
+                writtenSubs: [("en", "fresh.en.vtt")]
+            )
+            let freshContent = try String(contentsOf: URL(fileURLWithPath: "\(tmpDir.appendingPathComponent("fresh").path).info.json"), encoding: .utf8)
+            expect(freshContent.contains("\"id\" : \"id1\"") || freshContent.contains("\"id\":\"id1\""), "fresh .info.json written cleanly")
+
             // Unwritable directory must throw from writeSidecarInfoJSON (not silently succeed)
             let roDir = tmpDir.appendingPathComponent("readonly", isDirectory: true)
             try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
             try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roDir.path)
             defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roDir.path) }
 
-            let sampleInfo = MediaInfo(id: "id1", title: "Sample", site: "YouTube", webpageURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
             var infoWriteThrew = false
             do {
                 try DownloadEngine.writeSidecarInfoJSON(

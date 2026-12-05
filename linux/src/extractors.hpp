@@ -2226,18 +2226,20 @@ class YouTubeExtractor {
         return "";
     }
 
+public:
     static bool verify_tail_playable(const HTTPClient& client, const std::string& url, int64_t clen, const std::string& ua) {
         int64_t s = clen > 131072 ? (clen - 4096) : 0;
         int64_t e = clen > 131072 ? (clen - 1) : 2047;
         try {
             auto chunk = client.fetch_range(url, s, e, {{"User-Agent", ua}});
             return !chunk.empty();
+        } catch (const RateLimitException&) {
+            throw;
         } catch (...) {
             return false;
         }
     }
 
-public:
     struct PlayerCallResult {
         Json json;
         int status = 0;
@@ -2291,6 +2293,7 @@ private:
         return {resp.status == 200 ? Json::parse(resp.text()) : Json(), resp.status};
     }
 
+public:
     static bool is_xpe_caption_url(const std::string& raw_url) {
         ParsedURL pu = ParsedURL::parse(raw_url);
         if (!pu.query.empty()) {
@@ -2310,6 +2313,7 @@ private:
         return raw_url.find("exp=xpe") != std::string::npos;
     }
 
+private:
     static std::vector<SubtitleTrack> parse_caption_tracks(const Json& src) {
         std::vector<SubtitleTrack> out;
         if (!src.is_obj() || !src.has("captions")) return out;
@@ -2514,7 +2518,7 @@ public:
 
         WatchContext watch_ctx = fetch_watch();
         if (watch_ctx.status == 429) {
-            throw std::runtime_error("YouTube rate-limited this request (HTTP 429).");
+            throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
         }
         const std::string& visitor_data = watch_ctx.visitor_data;
         const Json& watch_ipr = watch_ctx.player_response;
@@ -2537,7 +2541,7 @@ public:
             if (needs_ios) {
                 PlayerCallResult ir = call_player_fn(profiles[1], visitor_data);
                 if (ir.status == 429) {
-                    throw std::runtime_error("YouTube rate-limited this request (HTTP 429).");
+                    throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
                 }
                 if (ir.json.is_obj()) {
                     ios_json = std::move(ir.json);
@@ -2599,7 +2603,7 @@ public:
             if (std::strcmp(prof.name, "IOS") == 0) ios_tried = true;
             PlayerCallResult pr = call_player_fn(prof, visitor_data);
             if (pr.status == 429) {
-                throw std::runtime_error("YouTube rate-limited this request (HTTP 429).");
+                throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
             }
             Json resp = std::move(pr.json);
             if (!resp.is_obj()) continue;
@@ -2755,7 +2759,7 @@ public:
             ios_tried = true;
             PlayerCallResult ir = call_player_fn(profiles[1], visitor_data);
             if (ir.status == 429) {
-                throw std::runtime_error("YouTube rate-limited this request (HTTP 429).");
+                throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
             }
             if (ir.json.is_obj()) {
                 auto isubs = parse_caption_tracks(ir.json);
@@ -2783,7 +2787,7 @@ public:
         }
         if (vid.empty() && (u.path.rfind("/@", 0) == 0 || u.path.rfind("/channel/", 0) == 0 || u.path.rfind("/c/", 0) == 0)) {
             auto r = client.fetch(raw_url);
-            if (r.status == 429) throw std::runtime_error("YouTube rate-limited this request (HTTP 429).");
+            if (r.status == 429) throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
             std::string html = r.text();
             std::string cid = strutil::find_json_field(html, "externalId");
             if (cid.size() == 24 && cid.rfind("UC", 0) == 0) {

@@ -40,6 +40,10 @@
 
 namespace ubit {
 
+struct RateLimitException : std::runtime_error {
+    explicit RateLimitException(const std::string& msg = "HTTP 429 (rate limited)") : std::runtime_error(msg) {}
+};
+
 #ifdef __wasi__
 // shortcut: wasm32-wasip1 has no threads, so a pool runs its workers one after another (one connection at a time);
 // move to wasm32-wasip1-threads if single-connection downloads prove too slow.
@@ -884,7 +888,7 @@ public:
                 int mon = parse_month(mon_s);
                 char c1 = 0, c2 = 0;
                 std::istringstream tss(hms);
-                if (mon >= 1 && day >= 1 && day <= 31 && year >= 1970 &&
+                if (mon >= 1 && day >= 1 && day <= 31 && year >= 1970 && year <= 9999 &&
                     (tss >> hh >> c1 >> mm >> c2 >> ss) && c1 == ':' && c2 == ':' &&
                     hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 60 &&
                     ascii_lower(tz) == "gmt") {
@@ -893,7 +897,9 @@ public:
                     int64_t now = (now_epoch_sec >= 0) ? now_epoch_sec
                         : std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
                     int64_t diff = target - now;
-                    return diff > 0 ? diff * 1000 : 0;
+                    if (diff <= 0) return 0;
+                    if (diff > 86400LL * 365LL) return 86400LL * 365LL * 1000LL;
+                    return diff * 1000LL;
                 }
             }
         }
@@ -949,6 +955,7 @@ public:
     std::vector<uint8_t> fetch_range(const std::string& url, int64_t start, int64_t end, std::map<std::string, std::string> headers = {}) const {
         headers["Range"] = "bytes=" + std::to_string(start) + "-" + std::to_string(end);
         auto r = fetch(url, "GET", headers);
+        if (r.status == 429) throw RateLimitException("HTTP 429 (rate limited)");
         if (r.status != 206 && r.status != 200) throw std::runtime_error("HTTP " + std::to_string(r.status));
         return r.body;
     }

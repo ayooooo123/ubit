@@ -288,7 +288,32 @@ inline void print_get_help() {
     );
 }
 
-inline int run_get(const std::vector<std::string>& args) {
+using GetExtractHook = std::function<MediaInfo(const std::string& url, const HTTPClient& client, bool subs_only)>;
+using GetDownloadHook = std::function<fs::path(
+    const std::string& url,
+    const MediaInfo* pre_extracted,
+    const Settings& settings,
+    const DownloadOpts& opts,
+    const EventCallbacks& cb,
+    std::atomic<bool>& cancel_flag
+)>;
+
+inline int run_get(
+    const std::vector<std::string>& args,
+    const GetExtractHook& extract_fn = [](const std::string& u, const HTTPClient& c, bool subs_only) {
+        return ExtractorRegistry::extract(u, c, subs_only);
+    },
+    const GetDownloadHook& download_fn = [](
+        const std::string& u,
+        const MediaInfo* pre,
+        const Settings& s,
+        const DownloadOpts& o,
+        const EventCallbacks& cb,
+        std::atomic<bool>& cf
+    ) {
+        return download_single_item(u, pre, s, o, cb, cf);
+    }
+) {
     for (const auto& a : args) if (a == "-h" || a == "--help") { print_get_help(); return 0; }
     Settings settings = Settings::load();
     DownloadOpts opts = DownloadOpts::from_settings(settings);
@@ -427,15 +452,15 @@ inline int run_get(const std::vector<std::string>& args) {
 
         try {
             HTTPClient probe_client = make_http_client(settings, opts);
-            MediaInfo initial = ExtractorRegistry::extract(u, probe_client);
+            MediaInfo initial = extract_fn(u, probe_client, opts.subs_only);
             if (!initial.entries.empty() && initial.formats.empty()) {
                 DownloadOpts pl_opts = opts;
                 pl_opts.playlist_title = initial.title;
                 for (const auto& entry : initial.entries) {
-                    download_single_item(entry.url, nullptr, settings, pl_opts, cb, g_cancel_flag);
+                    download_fn(entry.url, nullptr, settings, pl_opts, cb, g_cancel_flag);
                 }
             } else {
-                download_single_item(u, &initial, settings, opts, cb, g_cancel_flag);
+                download_fn(u, &initial, settings, opts, cb, g_cancel_flag);
             }
         } catch (const InterruptedException&) {
             lib_item["state"] = "paused";
@@ -508,6 +533,7 @@ inline int run_info(const std::vector<std::string>& args, bool fmts_only) {
 
 } // namespace ubit
 
+#ifndef UBIT_NO_MAIN
 int main(int argc, char** argv) {
     using namespace ubit;
 #ifdef __wasi__
@@ -569,3 +595,4 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) all_args.emplace_back(argv[i]);
     return run_get(all_args);
 }
+#endif

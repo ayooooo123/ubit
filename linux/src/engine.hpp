@@ -256,6 +256,10 @@ inline std::vector<SubtitleTrack> choose_subtitles(const std::vector<SubtitleTra
     bool want_all = wanted.empty();
     for (const auto& w : wanted) if (w == "all") { want_all = true; break; }
 
+    auto track_rank = [](const SubtitleTrack& t) -> int {
+        bool usable = !YouTubeExtractor::is_xpe_caption_url(t.url);
+        return (usable ? 2 : 0) + (t.is_auto ? 0 : 1);
+    };
     std::vector<std::string> order;
     std::map<std::string, SubtitleTrack> by_lang;
     for (const auto& t : available) {
@@ -272,7 +276,7 @@ inline std::vector<SubtitleTrack> choose_subtitles(const std::vector<SubtitleTra
         }
         auto it = by_lang.find(key);
         if (it != by_lang.end()) {
-            if (it->second.is_auto && !t.is_auto) {
+            if (track_rank(t) > track_rank(it->second)) {
                 it->second = t;
             }
         } else {
@@ -325,6 +329,91 @@ inline fs::path resolve_subs_only_stem(const fs::path& base_stem, const std::vec
     return base_stem;
 }
 
+inline fs::path resolve_download_path(
+    const fs::path& base_media_path,
+    const std::vector<std::string>& subtitle_langs = {},
+    bool include_info_json = false
+) {
+    fs::path dir = base_media_path.parent_path();
+    std::string base_stem = base_media_path.stem().string();
+    std::string ext = base_media_path.extension().string();
+    std::vector<std::string> safe_langs;
+    safe_langs.reserve(subtitle_langs.size());
+    for (const auto& l : subtitle_langs) safe_langs.push_back(sanitize_filename(l));
+
+    auto candidate_media = [&](const std::string& stem_name) -> fs::path {
+        return dir / (stem_name + ext);
+    };
+    auto collides = [&](const std::string& stem_name) -> bool {
+        if (fs::exists(candidate_media(stem_name))) return true;
+        fs::path stem_path = dir / stem_name;
+        if (include_info_json) {
+            fs::path jp = stem_path;
+            jp += ".info.json";
+            if (fs::exists(jp)) return true;
+        }
+        for (const auto& sl : safe_langs) {
+            fs::path vp = stem_path;
+            vp += "." + sl + ".vtt";
+            if (fs::exists(vp)) return true;
+        }
+        return false;
+    };
+
+    if (!collides(base_stem)) return base_media_path;
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand_stem = base_stem + " (" + std::to_string(n) + ")";
+        if (!collides(cand_stem)) return candidate_media(cand_stem);
+    }
+    return base_media_path;
+}
+
+inline void write_sidecar_info_json(
+    const MediaInfo& info,
+    const fs::path& stem_path,
+    const fs::path* media_path,
+    const std::vector<std::pair<std::string, std::string>>& written_subs
+) {
+    Json j = Json::object();
+    j["id"] = info.id;
+    j["title"] = info.title;
+    j["site"] = info.site;
+    j["url"] = info.webpage_url;
+    j["tool"] = std::string("ubit ") + UBIT_VERSION;
+    if (!info.author.empty()) j["author"] = info.author;
+    if (!info.upload_date.empty()) j["date"] = info.upload_date;
+    if (info.duration > 0.0) j["duration_seconds"] = info.duration;
+    if (!info.description.empty()) j["description"] = info.description;
+    if (!info.thumbnail.empty()) j["thumbnail"] = info.thumbnail;
+    if (media_path) {
+        Json m = Json::object();
+        m["file"] = media_path->filename().string();
+        std::string ext = media_path->extension().string();
+        if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+        m["format"] = strutil::to_lower(ext);
+        std::error_code mec;
+        m["bytes"] = (int64_t)fs::file_size(*media_path, mec);
+        j["media"] = std::move(m);
+    }
+    if (!written_subs.empty()) {
+        Json arr = Json::array();
+        for (const auto& [lg, fn] : written_subs) {
+            Json t = Json::object();
+            t["lang"] = lg;
+            t["file"] = fn;
+            arr.a.push_back(std::move(t));
+        }
+        j["transcripts"] = std::move(arr);
+    }
+    std::string dump = j.dump(2);
+    fs::path json_path = stem_path;
+    json_path += ".info.json";
+    if (fs::exists(json_path)) {
+        throw std::runtime_error("Metadata sidecar already exists: " + json_path.string());
+    }
+    write_file_atomic(json_path, dump.data(), dump.size());
+}
+
 inline fs::path download_single_item(
     const std::string& url,
     const MediaInfo* pre_extracted,
@@ -362,41 +451,7 @@ inline fs::path download_single_item(
 
     auto write_sidecar_info = [&](const fs::path& stem_path, const fs::path* media_path,
                                   const std::vector<std::pair<std::string, std::string>>& written_subs) {
-        Json j = Json::object();
-        j["id"] = info.id;
-        j["title"] = info.title;
-        j["site"] = info.site;
-        j["url"] = info.webpage_url;
-        j["tool"] = std::string("ubit ") + UBIT_VERSION;
-        if (!info.author.empty()) j["author"] = info.author;
-        if (!info.upload_date.empty()) j["date"] = info.upload_date;
-        if (info.duration > 0.0) j["duration_seconds"] = info.duration;
-        if (!info.description.empty()) j["description"] = info.description;
-        if (!info.thumbnail.empty()) j["thumbnail"] = info.thumbnail;
-        if (media_path) {
-            Json m = Json::object();
-            m["file"] = media_path->filename().string();
-            std::string ext = media_path->extension().string();
-            if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
-            m["format"] = strutil::to_lower(ext);
-            std::error_code mec;
-            m["bytes"] = (int64_t)fs::file_size(*media_path, mec);
-            j["media"] = std::move(m);
-        }
-        if (!written_subs.empty()) {
-            Json arr = Json::array();
-            for (const auto& [lg, fn] : written_subs) {
-                Json t = Json::object();
-                t["lang"] = lg;
-                t["file"] = fn;
-                arr.a.push_back(std::move(t));
-            }
-            j["transcripts"] = std::move(arr);
-        }
-        std::string dump = j.dump(2);
-        fs::path json_path = stem_path;
-        json_path += ".info.json";
-        write_file_atomic(json_path, dump.data(), dump.size());
+        write_sidecar_info_json(info, stem_path, media_path, written_subs);
     };
 
     if (opts.subs_only) {
@@ -461,14 +516,13 @@ inline fs::path download_single_item(
     }
 
     std::string rel_name = render_template(opts.filename_tpl.empty() ? settings.tpl : opts.filename_tpl, info, sel.display_quality(), target_ext);
-    fs::path final_path = base_dir / rel_name;
-    if (fs::exists(final_path)) {
-        std::string stem = final_path.stem().string(), ex = final_path.extension().string();
-        for (int n = 2; n < 1000; ++n) {
-            fs::path cand = final_path.parent_path() / (stem + " (" + std::to_string(n) + ")" + ex);
-            if (!fs::exists(cand)) { final_path = cand; break; }
+    std::vector<std::string> planned_sub_langs;
+    if (opts.download_subs && opts.external_subs && !info.subtitles.empty()) {
+        for (const auto& st : choose_subtitles(info.subtitles, opts.sub_langs)) {
+            planned_sub_langs.push_back(st.lang);
         }
     }
+    fs::path final_path = resolve_download_path(base_dir / rel_name, planned_sub_langs, opts.write_info_json);
 
     if (cb.on_info) cb.on_info(info, sel.display_quality(), target_ext, final_path);
 
@@ -521,6 +575,8 @@ inline fs::path download_single_item(
             write_file_atomic(dest, out.data(), out.size());
             base_sec = segs[first_i].start_sec;
             return true;
+        } catch (const RateLimitException&) {
+            throw;
         } catch (...) {
             return false;
         }
@@ -665,6 +721,7 @@ inline fs::path download_single_item(
     if (!has_v && has_a && ak == "mp4" && opts.target_format.empty() && target_ext != "m4a" && target_ext != "mp4") {
         target_ext = "m4a";
         final_path.replace_extension(".m4a");
+        final_path = resolve_download_path(final_path, planned_sub_langs, opts.write_info_json);
     }
 
     fs::path staged_final = job_dir / ("output." + target_ext);
@@ -745,6 +802,7 @@ inline fs::path download_single_item(
             if (target_ext != want_ext) {
                 target_ext = want_ext;
                 final_path.replace_extension("." + want_ext);
+                final_path = resolve_download_path(final_path, planned_sub_langs, opts.write_info_json);
                 staged_final = job_dir / ("output." + want_ext);
             }
         } else if (!can_webm && target_ext == "webm") {

@@ -14,8 +14,10 @@ public enum HTTPError: LocalizedError {
         case .status(let code, let u): return "HTTP \(code) from \(URL(string: u)?.host ?? u)"
         case .rateLimited(let u, let retryAfter):
             let host = URL(string: u)?.host ?? u
-            if let ra = retryAfter, ra > 0 {
-                return "HTTP 429 (rate limited, retry after \(Int(ra.rounded()))s) from \(host)"
+            if let ra = retryAfter, ra.isFinite, ra > 0 {
+                let rounded = ra.rounded()
+                let secsText = Int(exactly: rounded).map(String.init) ?? String(format: "%.0f", rounded)
+                return "HTTP 429 (rate limited, retry after \(secsText)s) from \(host)"
             }
             return "HTTP 429 (rate limited) from \(host)"
         case .staleLink(let code): return "Stream link expired (HTTP \(code))"

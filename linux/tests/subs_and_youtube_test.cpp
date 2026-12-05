@@ -1,13 +1,85 @@
-#include "../src/engine.hpp"
+#define UBIT_NO_MAIN
+#include "../src/main.cpp"
+#include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 using namespace ubit;
+
+struct Loopback429Server {
+    int listen_fd = -1;
+    int port = 0;
+    std::atomic<int> hits{0};
+    std::atomic<bool> stop{false};
+    std::thread worker;
+
+    Loopback429Server() {
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(listen_fd >= 0);
+        int one = 1;
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(::bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) == 0);
+        assert(::listen(listen_fd, 16) == 0);
+        socklen_t alen = sizeof(addr);
+        assert(::getsockname(listen_fd, (sockaddr*)&addr, &alen) == 0);
+        port = ntohs(addr.sin_port);
+        worker = std::thread([this]() {
+            while (!stop.load()) {
+                int cfd = ::accept(listen_fd, nullptr, nullptr);
+                if (cfd < 0) break;
+                char buf[2048];
+                (void)::recv(cfd, buf, sizeof(buf), 0);
+                if (stop.load()) {
+                    ::close(cfd);
+                    break;
+                }
+                ++hits;
+                const char* resp =
+                    "HTTP/1.1 429 Too Many Requests\r\n"
+                    "Retry-After: 120\r\n"
+                    "Content-Length: 0\r\n"
+                    "Connection: close\r\n\r\n";
+                (void)::send(cfd, resp, std::strlen(resp), 0);
+                ::close(cfd);
+            }
+        });
+    }
+
+    ~Loopback429Server() {
+        stop.store(true);
+        if (port > 0) {
+            int wake_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (wake_fd >= 0) {
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = htons((uint16_t)port);
+                (void)::connect(wake_fd, (sockaddr*)&addr, sizeof(addr));
+                ::close(wake_fd);
+            }
+        }
+        if (worker.joinable()) worker.join();
+        if (listen_fd >= 0) {
+            ::close(listen_fd);
+            listen_fd = -1;
+        }
+    }
+
+    std::string url(const std::string& path) const {
+        return "http://127.0.0.1:" + std::to_string(port) + path;
+    }
+};
 
 static Json make_caption(const std::string& lang, const std::string& url, bool is_auto = false) {
     Json ct = Json::object();
@@ -24,7 +96,8 @@ static Json make_player_resp(
     const std::string& status,
     const std::vector<Json>& captions = {},
     const std::vector<Json>& formats = {},
-    const std::string& pub_date = "2024-06-01"
+    const std::string& pub_date = "2024-06-01",
+    const std::string& hls_manifest_url = ""
 ) {
     Json r = Json::object();
     Json ps = Json::object(); ps["status"] = status;
@@ -47,10 +120,16 @@ static Json make_player_resp(
         Json cap = Json::object(); cap["playerCaptionsTracklistRenderer"] = std::move(tl);
         r["captions"] = std::move(cap);
     }
-    if (!formats.empty()) {
-        Json arr = Json::array();
-        for (const auto& f : formats) arr.a.push_back(f);
-        Json sd = Json::object(); sd["adaptiveFormats"] = std::move(arr);
+    if (!formats.empty() || !hls_manifest_url.empty()) {
+        Json sd = Json::object();
+        if (!formats.empty()) {
+            Json arr = Json::array();
+            for (const auto& f : formats) arr.a.push_back(f);
+            sd["adaptiveFormats"] = std::move(arr);
+        }
+        if (!hls_manifest_url.empty()) {
+            sd["hlsManifestUrl"] = hls_manifest_url;
+        }
         r["streamingData"] = std::move(sd);
     }
     return r;
@@ -194,6 +273,12 @@ int main() {
         assert(threw);
         assert(calls_429.size() == 1 && calls_429[0] == "VISIONOS");
 
+        // Oversized Retry-After delta-seconds and far-future HTTP-date cap safely without overflow
+        assert(HTTPClient::parse_retry_after_ms("99999999999999999999", now_epoch) == 86400LL * 365LL * 1000LL);
+        assert(HTTPClient::compute_retry_delay_ms(429, "99999999999999999999", 0, 60000, now_epoch) == -1);
+        assert(HTTPClient::parse_retry_after_ms("Fri, 31 Dec 9999 23:59:59 GMT", now_epoch) == 86400LL * 365LL * 1000LL);
+        assert(HTTPClient::compute_retry_delay_ms(429, "Fri, 31 Dec 9999 23:59:59 GMT", 0, 60000, now_epoch) == -1);
+
         // Terminal 429 on watch page makes zero player calls
         int player_after_watch_429 = 0;
         threw = false;
@@ -209,14 +294,168 @@ int main() {
                 [&](const std::string&, int64_t, const std::string&) { return false; },
                 [&](const std::string&, const std::string&) { return std::vector<MediaFormat>{}; }
             );
-        } catch (const std::exception& ex) {
+        } catch (const RateLimitException& ex) {
             threw = std::string(ex.what()).find("429") != std::string::npos;
         }
         assert(threw);
         assert(player_after_watch_429 == 0);
+
+        // Terminal media range 429 in verify_tail_playable stops immediately (1 player POST + 1 range GET, NO profile switch)
+        {
+            Loopback429Server srv;
+            HTTPClient client;
+            Json sample_fmt = Json::object();
+            sample_fmt["itag"] = (int64_t)140;
+            sample_fmt["url"] = srv.url("/videoplayback");
+            sample_fmt["mimeType"] = "audio/mp4";
+            sample_fmt["contentLength"] = "5000000";
+
+            std::vector<std::string> range_player_calls;
+            bool caught_429 = false;
+            try {
+                (void)YouTubeExtractor::extract_video_with_deps(
+                    "dQw4w9WgXcQ",
+                    false,
+                    [&]() { return YouTubeExtractor::WatchContext{"CgtTEST", Json(), 200}; },
+                    [&](const auto& prof, const std::string&) {
+                        range_player_calls.push_back(prof.name);
+                        return YouTubeExtractor::PlayerCallResult{make_player_resp("OK", {}, {sample_fmt}), 200};
+                    },
+                    [&](const std::string& url, int64_t clen, const std::string& ua) {
+                        return YouTubeExtractor::verify_tail_playable(client, url, clen, ua);
+                    },
+                    [&](const std::string&, const std::string&) { return std::vector<MediaFormat>{}; }
+                );
+            } catch (const RateLimitException&) {
+                caught_429 = true;
+            }
+            assert(caught_429);
+            assert(range_player_calls.size() == 1 && range_player_calls[0] == "VISIONOS");
+            assert(srv.hits.load() == 1);
+        }
+
+        // Terminal HLS manifest 429 stops immediately before IOS fallback (1 player POST + 1 HLS GET)
+        {
+            Loopback429Server srv;
+            HTTPClient client;
+            std::vector<std::string> hls_player_calls;
+            bool caught_429 = false;
+            try {
+                (void)YouTubeExtractor::extract_video_with_deps(
+                    "dQw4w9WgXcQ",
+                    false,
+                    [&]() { return YouTubeExtractor::WatchContext{"CgtTEST", Json(), 200}; },
+                    [&](const auto& prof, const std::string&) {
+                        hls_player_calls.push_back(prof.name);
+                        return YouTubeExtractor::PlayerCallResult{
+                            make_player_resp(
+                                "OK",
+                                {make_caption("en", "https://captions.example.test/t?exp=xpe", false)},
+                                {},
+                                "2024-06-01",
+                                srv.url("/master.m3u8")
+                            ),
+                            200
+                        };
+                    },
+                    [&](const std::string&, int64_t, const std::string&) { return false; },
+                    [&](const std::string& manifest, const std::string& ua) {
+                        return HLSEngine::extract_formats(client, manifest, {{"User-Agent", ua}}, "hls");
+                    }
+                );
+            } catch (const RateLimitException&) {
+                caught_429 = true;
+            }
+            assert(caught_429);
+            assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "VISIONOS");
+            assert(srv.hits.load() == 1);
+        }
     }
 
-    // 4. Subtitle human-over-auto selection & collision-safe output paths + unwritable failure
+    // 4. Linux CLI entry (`run_get`) passes `opts.subs_only` on first extractor call + final subtitle selection
+    {
+        fs::path cli_tmp = fs::temp_directory_path() / "ubit-cpp-cli-subs-test";
+        std::error_code ec;
+        fs::remove_all(cli_tmp, ec);
+        fs::create_directories(cli_tmp, ec);
+        ::setenv("UBIT_CONFIG_DIR", cli_tmp.c_str(), 1);
+
+        bool observed_subs_only = false;
+        int cli_tail_calls = 0;
+        int cli_hls_calls = 0;
+        bool download_called = false;
+        std::string selected_url;
+
+        Json sample_fmt = Json::object();
+        sample_fmt["itag"] = (int64_t)140;
+        sample_fmt["url"] = "https://media.example.test/a.m4a";
+        sample_fmt["mimeType"] = "audio/mp4";
+        sample_fmt["contentLength"] = "5000000";
+
+        Json watch_blocked_human = make_player_resp("OK", {
+            make_caption("en", "https://captions.example.test/t?v=1&exp=xpe", false),
+        }, {sample_fmt});
+        Json ios_usable_auto = make_player_resp("OK", {
+            make_caption("en", "https://captions.example.test/t?v=1&exp=xpo", true),
+        });
+
+        int rc = run_get(
+            {"--subs-only", "--sub-langs", "en", "--no-library", "--quiet", "-o", cli_tmp.string(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+            [&](const std::string&, const HTTPClient&, bool subs_only) -> MediaInfo {
+                observed_subs_only = subs_only;
+                return YouTubeExtractor::extract_video_with_deps(
+                    "dQw4w9WgXcQ",
+                    subs_only,
+                    [&]() { return YouTubeExtractor::WatchContext{"CgtTEST", watch_blocked_human, 200}; },
+                    [&](const auto&, const std::string&) { return YouTubeExtractor::PlayerCallResult{ios_usable_auto, 200}; },
+                    [&](const std::string&, int64_t, const std::string&) { ++cli_tail_calls; return true; },
+                    [&](const std::string&, const std::string&) { ++cli_hls_calls; return std::vector<MediaFormat>{}; }
+                );
+            },
+            [&](const std::string&, const MediaInfo* pre, const Settings&, const DownloadOpts& opts, const EventCallbacks&, std::atomic<bool>&) -> fs::path {
+                download_called = true;
+                assert(opts.subs_only);
+                assert(pre != nullptr);
+                assert(pre->formats.empty());
+                auto final_subs = choose_subtitles(pre->subtitles, opts.sub_langs);
+                assert(final_subs.size() == 1);
+                selected_url = final_subs[0].url;
+                return cli_tmp / "out.en.vtt";
+            }
+        );
+        assert(rc == 0);
+        assert(observed_subs_only);
+        assert(cli_tail_calls == 0);
+        assert(cli_hls_calls == 0);
+        assert(download_called);
+        assert(selected_url.find("exp=xpo") != std::string::npos);
+
+        // Normal CLI download passes subs_only == false on first extractor call
+        bool normal_subs_only = true;
+        int rc2 = run_get(
+            {"--no-library", "--quiet", "-o", cli_tmp.string(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+            [&](const std::string&, const HTTPClient&, bool subs_only) -> MediaInfo {
+                normal_subs_only = subs_only;
+                MediaInfo inf;
+                inf.id = "dQw4w9WgXcQ";
+                inf.title = "Sample";
+                inf.site = "YouTube";
+                MediaFormat mf;
+                mf.id = "140"; mf.url = "https://media.example.test/a.m4a"; mf.ext = "m4a";
+                inf.formats.push_back(mf);
+                return inf;
+            },
+            [&](const std::string&, const MediaInfo*, const Settings&, const DownloadOpts& opts, const EventCallbacks&, std::atomic<bool>&) -> fs::path {
+                assert(!opts.subs_only);
+                return cli_tmp / "out.m4a";
+            }
+        );
+        assert(rc2 == 0);
+        assert(!normal_subs_only);
+        fs::remove_all(cli_tmp, ec);
+    }
+
+    // 5. Subtitle usability + human-over-auto selection, collision-safe normal/subs-only paths & existing sidecar protection
     {
         std::vector<SubtitleTrack> tracks = {
             {"en", "English (auto)", "https://example.test/auto.vtt", "vtt", true},
@@ -231,6 +470,21 @@ int main() {
         assert(!chosen[0].is_auto);
         assert(chosen[0].url == "https://example.test/human.vtt");
 
+        // Blocked xpe human track loses to usable auto track regardless of order
+        std::vector<SubtitleTrack> mixed = {
+            {"en", "English", "https://captions.example.test/t?v=1&exp=xpe", "vtt", false},
+            {"en", "English (auto)", "https://captions.example.test/t?v=1&exp=xpo", "vtt", true},
+        };
+        auto mixed_chosen = choose_subtitles(mixed, "en");
+        assert(mixed_chosen.size() == 1);
+        assert(mixed_chosen[0].url.find("exp=xpo") != std::string::npos);
+        assert(mixed_chosen[0].is_auto);
+
+        std::vector<SubtitleTrack> mixed_rev = {mixed[1], mixed[0]};
+        auto mixed_rev_chosen = choose_subtitles(mixed_rev, "en");
+        assert(mixed_rev_chosen.size() == 1);
+        assert(mixed_rev_chosen[0].url.find("exp=xpo") != std::string::npos);
+
         fs::path tmp = fs::temp_directory_path() / "ubit-cpp-subs-test";
         std::error_code ec;
         fs::remove_all(tmp, ec);
@@ -244,6 +498,36 @@ int main() {
 
         fs::path unique_vtt = unique_destination_path(existing);
         assert(unique_vtt.filename().string() == "sample.en (2).vtt");
+
+        // Normal download avoids replacing existing sidecar metadata when no matching media file exists
+        fs::path existing_info = tmp / "onlysidecar.info.json";
+        write_file_atomic(existing_info, "{\"existing\":true}", 17);
+        fs::path resolved_media_info = resolve_download_path(tmp / "onlysidecar.mp4", {}, true);
+        assert(resolved_media_info.filename().string() == "onlysidecar (2).mp4");
+
+        fs::path resolved_media_no_info = resolve_download_path(tmp / "onlysidecar.mp4", {}, false);
+        assert(resolved_media_no_info.filename().string() == "onlysidecar.mp4");
+
+        fs::path resolved_media_vtt = resolve_download_path(tmp / "sample.mp4", {"en"}, false);
+        assert(resolved_media_vtt.filename().string() == "sample (2).mp4");
+
+        // write_sidecar_info_json refuses to overwrite an existing .info.json
+        MediaInfo sample_info;
+        sample_info.id = "id1";
+        sample_info.title = "Sample";
+        sample_info.site = "YouTube";
+        sample_info.webpage_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        bool overwrite_threw = false;
+        try {
+            write_sidecar_info_json(sample_info, tmp / "onlysidecar", nullptr, {});
+        } catch (const std::exception&) {
+            overwrite_threw = true;
+        }
+        assert(overwrite_threw);
+        assert(read_file_text(existing_info) == "{\"existing\":true}");
+
+        write_sidecar_info_json(sample_info, tmp / "fresh", nullptr, {{"en", "fresh.en.vtt"}});
+        assert(read_file_text(tmp / "fresh.info.json").find("\"id\"") != std::string::npos);
 
         // Unwritable directory must throw on write_file_atomic
         fs::path ro_dir = tmp / "readonly";

@@ -542,7 +542,13 @@ public struct YouTubeExtractor: SiteExtractor {
 
             // Pre-flight tail-range probe to reject partial-preview GVS PO-token 403 streams BEFORE downloading!
             if let probeTarget = parsed.first(where: { ($0.filesize ?? 0) > 2_000_000 }) ?? parsed.first {
-                let playable = try await verifyTail(probeTarget.url, probeTarget.filesize, profile.userAgent)
+                let playable: Bool
+                do {
+                    playable = try await verifyTail(probeTarget.url, probeTarget.filesize, profile.userAgent)
+                } catch {
+                    if isRateLimitError(error) { throw rateLimitExtractorError(error) }
+                    playable = false
+                }
                 if playable {
                     chosenResp = resp
                     chosenFormats = parsed
@@ -576,21 +582,27 @@ public struct YouTubeExtractor: SiteExtractor {
 
         var formats: [MediaFormat] = []
         if isLive, let hlsManifest = chosenHLSManifest {
-            if let hlsFmts = try? await extractHLS(hlsManifest, chosenHLSUA) {
+            do {
+                let hlsFmts = try await extractHLS(hlsManifest, chosenHLSUA)
                 for var hf in hlsFmts {
                     hf.isLive = true
                     formats.append(hf)
                 }
+            } catch {
+                if isRateLimitError(error) { throw rateLimitExtractorError(error) }
             }
             if formats.isEmpty { formats = chosenFormats }
         } else {
             formats = chosenFormats
             if formats.isEmpty, let hlsManifest = chosenHLSManifest {
-                if let hlsFmts = try? await extractHLS(hlsManifest, chosenHLSUA) {
+                do {
+                    let hlsFmts = try await extractHLS(hlsManifest, chosenHLSUA)
                     for var hf in hlsFmts {
                         hf.isLive = isLive
                         formats.append(hf)
                     }
+                } catch {
+                    if isRateLimitError(error) { throw rateLimitExtractorError(error) }
                 }
             }
         }

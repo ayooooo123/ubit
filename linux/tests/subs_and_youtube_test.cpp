@@ -568,6 +568,133 @@ int main() {
             assert(file_count == 1);
         }
 
+        // Fault-injection tests: (a) atomic publish failures (no direct-final fallback), (b) stage fsync/close EIO
+        {
+            const std::string payload = "{\"id\":\"fault\"}";
+
+            // (a) When exclusive rename is unsupported and link() fails with EPERM / EXDEV / EINVAL,
+            // fail cleanly without writing the final path and clean up the staging file.
+            for (int link_err : {EPERM, EXDEV, EINVAL}) {
+                fs::path fdir = tmp / ("fault_link_" + std::to_string(link_err));
+                fs::create_directories(fdir, ec);
+                fs::path target = fdir / "sidecar.info.json";
+
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = ENOSYS; return -1; };
+                ops.link_fn = [link_err](const char*, const char*) { errno = link_err; return -1; };
+
+                bool threw = false;
+                try {
+                    write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!fs::exists(target));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(fdir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+            }
+
+            // (a2) When exclusive rename is unsupported (ENOSYS) and link() succeeds, publish works cleanly
+            // and still refuses EEXIST without replacing.
+            {
+                fs::path ldir = tmp / "fault_link_ok";
+                fs::create_directories(ldir, ec);
+                fs::path target = ldir / "sidecar.info.json";
+
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = ENOSYS; return -1; };
+
+                write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                assert(read_file_text(target) == payload);
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ldir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+
+                bool eexist_threw = false;
+                const std::string other = "{\"id\":\"other\"}";
+                try {
+                    write_file_atomic_noreplace(target, other.data(), other.size(), {}, &ops);
+                } catch (const std::exception&) {
+                    eexist_threw = true;
+                }
+                assert(eexist_threw);
+                assert(read_file_text(target) == payload);
+                remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ldir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+            }
+
+            // (b1) Stage fsync() EIO must fail before publish, leave no final file, and clean up stage.
+            {
+                fs::path sdir = tmp / "fault_fsync_eio";
+                fs::create_directories(sdir, ec);
+                fs::path target = sdir / "sidecar.info.json";
+
+                bool publish_reached = false;
+                AtomicPublishOps ops;
+                ops.fsync_fn = [](int) { errno = EIO; return -1; };
+                ops.rename_excl_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+                ops.link_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+
+                bool threw = false;
+                try {
+                    write_file_atomic_noreplace(
+                        target,
+                        payload.data(),
+                        payload.size(),
+                        [&]() { publish_reached = true; },
+                        &ops
+                    );
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!publish_reached);
+                assert(!fs::exists(target));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(sdir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+            }
+
+            // (b2) Stage close() EIO must fail before publish, leave no final file, and clean up stage.
+            {
+                fs::path cdir = tmp / "fault_close_eio";
+                fs::create_directories(cdir, ec);
+                fs::path target = cdir / "sidecar.info.json";
+
+                bool publish_reached = false;
+                AtomicPublishOps ops;
+                ops.close_fn = [](int fd) {
+                    (void)::close(fd);
+                    errno = EIO;
+                    return -1;
+                };
+                ops.rename_excl_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+                ops.link_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+
+                bool threw = false;
+                try {
+                    write_file_atomic_noreplace(
+                        target,
+                        payload.data(),
+                        payload.size(),
+                        [&]() { publish_reached = true; },
+                        &ops
+                    );
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!publish_reached);
+                assert(!fs::exists(target));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(cdir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+            }
+        }
+
         // Unwritable directory must throw on write_file_atomic_noreplace and write_file_atomic
         fs::path ro_dir = tmp / "readonly";
         fs::create_directories(ro_dir, ec);

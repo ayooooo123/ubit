@@ -563,14 +563,50 @@ inline void write_file_atomic(const fs::path& p, const void* data, size_t len) {
     }
 }
 
+struct AtomicPublishOps {
+    std::function<int(int)> fsync_fn;
+    std::function<int(int)> close_fn;
+    std::function<int(const char*, const char*)> rename_excl_fn;
+    std::function<int(const char*, const char*)> link_fn;
+};
+
 inline void write_file_atomic_noreplace(
     const fs::path& p,
     const void* data,
     size_t len,
-    const std::function<void()>& before_publish = {}
+    const std::function<void()>& before_publish = {},
+    const AtomicPublishOps* ops = nullptr
 ) {
     std::error_code ec;
     if (!p.parent_path().empty()) fs::create_directories(p.parent_path(), ec);
+
+    auto do_fsync = [&](int fd) -> int {
+        return (ops && ops->fsync_fn) ? ops->fsync_fn(fd) : ::fsync(fd);
+    };
+    auto do_close = [&](int fd) -> int {
+        return (ops && ops->close_fn) ? ops->close_fn(fd) : ::close(fd);
+    };
+    auto do_rename_excl = [&](const char* src, const char* dst) -> int {
+        if (ops && ops->rename_excl_fn) return ops->rename_excl_fn(src, dst);
+#if defined(__linux__) && defined(SYS_renameat2)
+#ifndef RENAME_NOREPLACE
+        constexpr unsigned int kRenameNoReplace = 1u << 0;
+#else
+        constexpr unsigned int kRenameNoReplace = RENAME_NOREPLACE;
+#endif
+        return (int)::syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, kRenameNoReplace);
+#elif defined(__APPLE__)
+        return ::renamex_np(src, dst, RENAME_EXCL);
+#else
+        (void)src;
+        (void)dst;
+        errno = ENOSYS;
+        return -1;
+#endif
+    };
+    auto do_link = [&](const char* src, const char* dst) -> int {
+        return (ops && ops->link_fn) ? ops->link_fn(src, dst) : ::link(src, dst);
+    };
 
     auto write_all_fd = [&](int fd) -> bool {
         size_t off = 0;
@@ -612,68 +648,47 @@ inline void write_file_atomic_noreplace(
     } guard{tmp, true};
 
     if (!write_all_fd(fd)) {
-        ::close(fd);
-        throw std::runtime_error("Disk write failed: " + p.string());
+        int werr = errno;
+        (void)do_close(fd);
+        throw std::runtime_error("Disk write failed: " + p.string() + ": " + std::strerror(werr));
     }
-    ::fsync(fd);
-    ::close(fd);
+    while (do_fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        int serr = errno;
+        (void)do_close(fd);
+        throw std::runtime_error("Disk fsync failed: " + p.string() + ": " + std::strerror(serr));
+    }
+    if (do_close(fd) != 0) {
+        int cerr = errno;
+        throw std::runtime_error("Disk close failed: " + p.string() + ": " + std::strerror(cerr));
+    }
 
     if (before_publish) before_publish();
 
-#if defined(__linux__) && defined(SYS_renameat2)
-    {
-#ifndef RENAME_NOREPLACE
-        constexpr unsigned int kRenameNoReplace = 1u << 0;
-#else
-        constexpr unsigned int kRenameNoReplace = RENAME_NOREPLACE;
-#endif
-        if (::syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, p.c_str(), kRenameNoReplace) == 0) {
-            guard.active = false;
-            return;
-        }
-        if (errno == EEXIST) {
-            throw std::runtime_error("Destination already exists: " + p.string());
-        }
+    if (do_rename_excl(tmp.c_str(), p.c_str()) == 0) {
+        guard.active = false;
+        return;
     }
-#elif defined(__APPLE__)
-    {
-        if (::renamex_np(tmp.c_str(), p.c_str(), RENAME_EXCL) == 0) {
-            guard.active = false;
-            return;
-        }
-        if (errno == EEXIST) {
-            throw std::runtime_error("Destination already exists: " + p.string());
-        }
+    int rerr = errno;
+    if (rerr == EEXIST) {
+        throw std::runtime_error("Destination already exists: " + p.string());
     }
+    if (rerr != ENOSYS && rerr != EINVAL && rerr != EOPNOTSUPP && rerr != EPERM
+#ifdef ENOTSUP
+        && rerr != ENOTSUP
 #endif
+    ) {
+        throw std::runtime_error("Cannot atomically publish " + p.string() + ": " + std::strerror(rerr));
+    }
 
-    if (::link(tmp.c_str(), p.c_str()) == 0) {
+    if (do_link(tmp.c_str(), p.c_str()) == 0) {
         return; // guard unlinks tmp
     }
     int lerr = errno;
     if (lerr == EEXIST) {
         throw std::runtime_error("Destination already exists: " + p.string());
     }
-    if (lerr != EPERM && lerr != EOPNOTSUPP && lerr != ENOSYS && lerr != EXDEV && lerr != EINVAL
-#ifdef ENOTSUP
-        && lerr != ENOTSUP
-#endif
-    ) {
-        throw std::runtime_error("Cannot publish " + p.string() + ": " + std::strerror(lerr));
-    }
-
-    int dfd = ::open(p.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
-    if (dfd < 0) {
-        if (errno == EEXIST) throw std::runtime_error("Destination already exists: " + p.string());
-        throw std::runtime_error("Cannot write " + p.string());
-    }
-    if (!write_all_fd(dfd)) {
-        ::close(dfd);
-        ::unlink(p.c_str());
-        throw std::runtime_error("Disk write failed: " + p.string());
-    }
-    ::fsync(dfd);
-    ::close(dfd);
+    throw std::runtime_error("Cannot atomically publish " + p.string() + ": " + std::strerror(lerr));
 }
 
 // MARK: - Settings

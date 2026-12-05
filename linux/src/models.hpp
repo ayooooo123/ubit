@@ -564,10 +564,12 @@ inline void write_file_atomic(const fs::path& p, const void* data, size_t len) {
 }
 
 struct AtomicPublishOps {
+    std::function<void(int, const fs::path&)> after_open_fn;
     std::function<int(int)> fsync_fn;
     std::function<int(int)> close_fn;
     std::function<int(const char*, const char*)> rename_excl_fn;
     std::function<int(const char*, const char*)> link_fn;
+    std::function<int(const char*)> unlink_fn;
 };
 
 inline void write_file_atomic_noreplace(
@@ -607,6 +609,9 @@ inline void write_file_atomic_noreplace(
     auto do_link = [&](const char* src, const char* dst) -> int {
         return (ops && ops->link_fn) ? ops->link_fn(src, dst) : ::link(src, dst);
     };
+    auto do_unlink = [&](const char* path) -> int {
+        return (ops && ops->unlink_fn) ? ops->unlink_fn(path) : ::unlink(path);
+    };
 
     auto write_all_fd = [&](int fd) -> bool {
         size_t off = 0;
@@ -629,36 +634,56 @@ inline void write_file_atomic_noreplace(
     const uint64_t pid = (uint64_t)::getpid();
 #endif
 
+    // Set up cleanup guard before open() with zero-allocation references so no subsequent
+    // allocation or exception can leak the descriptor or staging file.
+    struct StageGuard {
+        const fs::path& path;
+        const AtomicPublishOps* ops = nullptr;
+        int fd = -1;
+        bool unlink_on_exit = false;
+        ~StageGuard() noexcept {
+            if (fd >= 0) {
+                if (ops && ops->close_fn) (void)ops->close_fn(fd);
+                else (void)::close(fd);
+                fd = -1;
+            }
+            if (unlink_on_exit && !path.empty()) {
+                if (ops && ops->unlink_fn) (void)ops->unlink_fn(path.c_str());
+                else (void)::unlink(path.c_str());
+            }
+        }
+    };
+
     fs::path tmp;
-    int fd = -1;
+    StageGuard guard{tmp, ops};
     for (int attempt = 0; attempt < 64; ++attempt) {
         uint64_t seq = ++tmp_seq;
         tmp = p;
         tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq) + "." + std::to_string(attempt);
-        fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
-        if (fd >= 0) break;
+        int opened = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (opened >= 0) {
+            guard.fd = opened;
+            guard.unlink_on_exit = true;
+            break;
+        }
         if (errno != EEXIST) throw std::runtime_error("Cannot write " + p.string());
     }
-    if (fd < 0) throw std::runtime_error("Cannot allocate staging file for " + p.string());
+    if (guard.fd < 0) throw std::runtime_error("Cannot allocate staging file for " + p.string());
 
-    struct TmpGuard {
-        fs::path path;
-        bool active = true;
-        ~TmpGuard() { if (active && !path.empty()) ::unlink(path.c_str()); }
-    } guard{tmp, true};
+    if (ops && ops->after_open_fn) ops->after_open_fn(guard.fd, tmp);
 
-    if (!write_all_fd(fd)) {
+    if (!write_all_fd(guard.fd)) {
         int werr = errno;
-        (void)do_close(fd);
         throw std::runtime_error("Disk write failed: " + p.string() + ": " + std::strerror(werr));
     }
-    while (do_fsync(fd) != 0) {
+    while (do_fsync(guard.fd) != 0) {
         if (errno == EINTR) continue;
         int serr = errno;
-        (void)do_close(fd);
         throw std::runtime_error("Disk fsync failed: " + p.string() + ": " + std::strerror(serr));
     }
-    if (do_close(fd) != 0) {
+    int fd_to_close = guard.fd;
+    guard.fd = -1;
+    if (do_close(fd_to_close) != 0) {
         int cerr = errno;
         throw std::runtime_error("Disk close failed: " + p.string() + ": " + std::strerror(cerr));
     }
@@ -666,7 +691,7 @@ inline void write_file_atomic_noreplace(
     if (before_publish) before_publish();
 
     if (do_rename_excl(tmp.c_str(), p.c_str()) == 0) {
-        guard.active = false;
+        guard.unlink_on_exit = false;
         return;
     }
     int rerr = errno;
@@ -682,7 +707,14 @@ inline void write_file_atomic_noreplace(
     }
 
     if (do_link(tmp.c_str(), p.c_str()) == 0) {
-        return; // guard unlinks tmp
+        guard.unlink_on_exit = false;
+        if (do_unlink(tmp.c_str()) != 0 && errno != ENOENT) {
+            int uerr = errno;
+            throw std::runtime_error(
+                "Published " + p.string() + " but failed to remove staging file " + tmp.string() + ": " + std::strerror(uerr)
+            );
+        }
+        return;
     }
     int lerr = errno;
     if (lerr == EEXIST) {

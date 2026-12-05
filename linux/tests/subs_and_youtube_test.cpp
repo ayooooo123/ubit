@@ -693,6 +693,77 @@ int main() {
                 for (const auto& _ : fs::directory_iterator(cdir)) { (void)_; ++remaining; }
                 assert(remaining == 0);
             }
+
+            // (c) Exception right after open() (e.g. bad_alloc) must close the fd AND unlink the staging file.
+            {
+                fs::path odir = tmp / "fault_after_open";
+                fs::create_directories(odir, ec);
+                fs::path target = odir / "sidecar.info.json";
+
+                int opened_fd = -1;
+                int closed_fd = -1;
+                fs::path stage_path;
+                AtomicPublishOps ops;
+                ops.after_open_fn = [&](int fd, const fs::path& sp) {
+                    opened_fd = fd;
+                    stage_path = sp;
+                    assert(fd >= 0);
+                    assert(fs::exists(sp));
+                    throw std::bad_alloc();
+                };
+                ops.close_fn = [&](int fd) {
+                    closed_fd = fd;
+                    return ::close(fd);
+                };
+
+                bool caught_bad_alloc = false;
+                try {
+                    write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                } catch (const std::bad_alloc&) {
+                    caught_bad_alloc = true;
+                }
+                assert(caught_bad_alloc);
+                assert(opened_fd >= 0);
+                assert(closed_fd == opened_fd);
+                assert(::fcntl(opened_fd, F_GETFD) == -1 && errno == EBADF);
+                assert(!fs::exists(target));
+                assert(!fs::exists(stage_path));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(odir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+            }
+
+            // (d) Unlink failure after hard-link publish must report the cleanup error while keeping the final file.
+            {
+                fs::path udir = tmp / "fault_unlink_after_link";
+                fs::create_directories(udir, ec);
+                fs::path target = udir / "sidecar.info.json";
+
+                std::string failed_stage;
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = ENOSYS; return -1; };
+                ops.unlink_fn = [&](const char* sp) {
+                    failed_stage = sp;
+                    errno = EACCES;
+                    return -1;
+                };
+
+                bool threw = false;
+                std::string err_msg;
+                try {
+                    write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                } catch (const std::exception& ex) {
+                    threw = true;
+                    err_msg = ex.what();
+                }
+                assert(threw);
+                assert(err_msg.find("staging") != std::string::npos);
+                assert(!failed_stage.empty());
+                assert(fs::exists(target));
+                assert(read_file_text(target) == payload);
+                assert(fs::exists(failed_stage));
+                (void)::unlink(failed_stage.c_str());
+            }
         }
 
         // Unwritable directory must throw on write_file_atomic_noreplace and write_file_atomic

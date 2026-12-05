@@ -13,6 +13,8 @@ struct DownloadOpts {
     bool download_subs = false;
     std::string sub_langs = "en";
     bool external_subs = false;
+    bool subs_only = false;
+    bool write_info_json = false;
     SectionRange section;
     std::string sponsor_mode = "keep";
     std::string sponsor_cats = "default";
@@ -156,7 +158,22 @@ inline SelectedPair select_formats(const std::vector<MediaFormat>& fmts, const D
 
     if (opts.audio_only) {
         if (auto* a = pick_best_audio(fmts, opts.prefer_compatible)) return {nullptr, a};
-        return {nullptr, &fmts[0]};
+        const MediaFormat* smallest = nullptr;
+        for (const auto& f : fmts) {
+            if (!f.has_audio()) continue;
+            if (!smallest) { smallest = &f; continue; }
+            if (opts.prefer_compatible && f.is_native_mp4() != smallest->is_native_mp4()) {
+                if (f.is_native_mp4()) smallest = &f;
+                continue;
+            }
+            int fh = f.height > 0 ? f.height : INT_MAX;
+            int sh = smallest->height > 0 ? smallest->height : INT_MAX;
+            if (fh != sh) { if (fh < sh) smallest = &f; continue; }
+            int64_t fs = f.filesize > 0 ? f.filesize : (f.bitrate > 0 ? f.bitrate : INT64_MAX);
+            int64_t ss = smallest->filesize > 0 ? smallest->filesize : (smallest->bitrate > 0 ? smallest->bitrate : INT64_MAX);
+            if (fs < ss) smallest = &f;
+        }
+        return {nullptr, smallest ? smallest : &fmts[0]};
     }
 
     int max_h = (opts.max_quality == "best" || opts.max_quality.empty()) ? 0 : std::atoi(opts.max_quality.c_str());
@@ -224,6 +241,180 @@ struct EventCallbacks {
     std::function<void(const fs::path&, int64_t, double)> on_done;
 };
 
+inline std::vector<SubtitleTrack> choose_subtitles(const std::vector<SubtitleTrack>& available, const std::string& lang_spec) {
+    std::vector<std::string> wanted;
+    {
+        size_t pos = 0;
+        while (pos <= lang_spec.size()) {
+            size_t c = lang_spec.find(',', pos);
+            std::string tok = strutil::to_lower(strutil::trim(c == std::string::npos ? lang_spec.substr(pos) : lang_spec.substr(pos, c - pos)));
+            if (!tok.empty()) wanted.push_back(std::move(tok));
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+    }
+    bool want_all = wanted.empty();
+    for (const auto& w : wanted) if (w == "all") { want_all = true; break; }
+
+    auto track_rank = [](const SubtitleTrack& t) -> int {
+        bool usable = !YouTubeExtractor::is_xpe_caption_url(t.url);
+        return (usable ? 2 : 0) + (t.is_auto ? 0 : 1);
+    };
+    std::vector<std::string> order;
+    std::map<std::string, SubtitleTrack> by_lang;
+    for (const auto& t : available) {
+        std::string key = strutil::to_lower(t.lang);
+        if (!want_all) {
+            bool matched = false;
+            for (const auto& w : wanted) {
+                if (key == w || (key.size() > w.size() && key.compare(0, w.size(), w) == 0 && key[w.size()] == '-')) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+        }
+        auto it = by_lang.find(key);
+        if (it != by_lang.end()) {
+            if (track_rank(t) > track_rank(it->second)) {
+                it->second = t;
+            }
+        } else {
+            order.push_back(key);
+            by_lang.emplace(key, t);
+        }
+    }
+    std::vector<SubtitleTrack> out;
+    out.reserve(order.size());
+    for (const auto& k : order) out.push_back(by_lang.at(k));
+    return out;
+}
+
+inline fs::path unique_destination_path(const fs::path& candidate) {
+    if (!fs::exists(candidate)) return candidate;
+    fs::path dir = candidate.parent_path();
+    std::string stem = candidate.stem().string();
+    std::string ext = candidate.extension().string();
+    for (int n = 2; n < 1000; ++n) {
+        fs::path next = dir / (stem + " (" + std::to_string(n) + ")" + ext);
+        if (!fs::exists(next)) return next;
+    }
+    return candidate;
+}
+
+inline fs::path resolve_subs_only_stem(const fs::path& base_stem, const std::vector<std::string>& langs, bool include_info_json) {
+    std::vector<std::string> safe_langs;
+    safe_langs.reserve(langs.size());
+    for (const auto& l : langs) safe_langs.push_back(sanitize_filename(l));
+    auto collides = [&](const fs::path& stem) -> bool {
+        for (const auto& sl : safe_langs) {
+            fs::path p = stem;
+            p += "." + sl + ".vtt";
+            if (fs::exists(p)) return true;
+        }
+        if (include_info_json) {
+            fs::path jp = stem;
+            jp += ".info.json";
+            if (fs::exists(jp)) return true;
+        }
+        return false;
+    };
+    if (!collides(base_stem)) return base_stem;
+    fs::path dir = base_stem.parent_path();
+    std::string name = base_stem.filename().string();
+    for (int n = 2; n < 1000; ++n) {
+        fs::path cand = dir / (name + " (" + std::to_string(n) + ")");
+        if (!collides(cand)) return cand;
+    }
+    return base_stem;
+}
+
+inline fs::path resolve_download_path(
+    const fs::path& base_media_path,
+    const std::vector<std::string>& subtitle_langs = {},
+    bool include_info_json = false
+) {
+    fs::path dir = base_media_path.parent_path();
+    std::string base_stem = base_media_path.stem().string();
+    std::string ext = base_media_path.extension().string();
+    std::vector<std::string> safe_langs;
+    safe_langs.reserve(subtitle_langs.size());
+    for (const auto& l : subtitle_langs) safe_langs.push_back(sanitize_filename(l));
+
+    auto candidate_media = [&](const std::string& stem_name) -> fs::path {
+        return dir / (stem_name + ext);
+    };
+    auto collides = [&](const std::string& stem_name) -> bool {
+        if (fs::exists(candidate_media(stem_name))) return true;
+        fs::path stem_path = dir / stem_name;
+        if (include_info_json) {
+            fs::path jp = stem_path;
+            jp += ".info.json";
+            if (fs::exists(jp)) return true;
+        }
+        for (const auto& sl : safe_langs) {
+            fs::path vp = stem_path;
+            vp += "." + sl + ".vtt";
+            if (fs::exists(vp)) return true;
+        }
+        return false;
+    };
+
+    if (!collides(base_stem)) return base_media_path;
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand_stem = base_stem + " (" + std::to_string(n) + ")";
+        if (!collides(cand_stem)) return candidate_media(cand_stem);
+    }
+    return base_media_path;
+}
+
+inline void write_sidecar_info_json(
+    const MediaInfo& info,
+    const fs::path& stem_path,
+    const fs::path* media_path,
+    const std::vector<std::pair<std::string, std::string>>& written_subs,
+    const std::function<void()>& before_publish = {}
+) {
+    Json j = Json::object();
+    j["id"] = info.id;
+    j["title"] = info.title;
+    j["site"] = info.site;
+    j["url"] = info.webpage_url;
+    j["tool"] = std::string("ubit ") + UBIT_VERSION;
+    if (!info.author.empty()) j["author"] = info.author;
+    if (!info.upload_date.empty()) j["date"] = info.upload_date;
+    if (info.duration > 0.0) j["duration_seconds"] = info.duration;
+    if (!info.description.empty()) j["description"] = info.description;
+    if (!info.thumbnail.empty()) j["thumbnail"] = info.thumbnail;
+    if (media_path) {
+        Json m = Json::object();
+        m["file"] = media_path->filename().string();
+        std::string ext = media_path->extension().string();
+        if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+        m["format"] = strutil::to_lower(ext);
+        std::error_code mec;
+        m["bytes"] = (int64_t)fs::file_size(*media_path, mec);
+        j["media"] = std::move(m);
+    }
+    if (!written_subs.empty()) {
+        Json arr = Json::array();
+        for (const auto& [lg, fn] : written_subs) {
+            Json t = Json::object();
+            t["lang"] = lg;
+            t["file"] = fn;
+            arr.a.push_back(std::move(t));
+        }
+        j["transcripts"] = std::move(arr);
+    }
+    std::string dump = j.dump(2);
+    fs::path json_path = stem_path;
+    json_path += ".info.json";
+    if (fs::exists(json_path)) {
+        throw std::runtime_error("Metadata sidecar already exists: " + json_path.string());
+    }
+    write_file_atomic_noreplace(json_path, dump.data(), dump.size(), before_publish);
+}
+
 inline fs::path download_single_item(
     const std::string& url,
     const MediaInfo* pre_extracted,
@@ -248,10 +439,57 @@ inline fs::path download_single_item(
     HTTPClient client = make_http_client(settings, opts, cfg_root);
 #endif
     if (cancel_flag.load()) throw InterruptedException();
-    MediaInfo info = (pre_extracted && !pre_extracted->formats.empty()) ? *pre_extracted : ExtractorRegistry::extract(url, client);
+    MediaInfo info = (pre_extracted && (!pre_extracted->formats.empty() || (opts.subs_only && !pre_extracted->subtitles.empty()))) ? *pre_extracted : ExtractorRegistry::extract(url, client, opts.subs_only);
     if (cancel_flag.load()) throw InterruptedException();
     if (info.is_drm && info.formats.empty()) throw std::runtime_error("This media is protected by DRM and can't be downloaded.");
     if (!opts.custom_title.empty()) info.title = opts.custom_title;
+
+    fs::path base_dir = expand_tilde(opts.output_dir.empty() ? settings.folder : opts.output_dir);
+    if (settings.site_folders && !info.site.empty()) base_dir /= sanitize_filename(info.site);
+    if (settings.playlist_folders && !opts.playlist_title.empty()) base_dir /= sanitize_filename(opts.playlist_title);
+    std::error_code ec;
+    fs::create_directories(base_dir, ec);
+
+    auto write_sidecar_info = [&](const fs::path& stem_path, const fs::path* media_path,
+                                  const std::vector<std::pair<std::string, std::string>>& written_subs) {
+        write_sidecar_info_json(info, stem_path, media_path, written_subs);
+    };
+
+    if (opts.subs_only) {
+        std::vector<SubtitleTrack> chosen = choose_subtitles(info.subtitles, opts.sub_langs);
+        if (chosen.empty()) throw std::runtime_error("No matching subtitles available for this link.");
+        std::string rel_dummy = render_template(opts.filename_tpl.empty() ? settings.tpl : opts.filename_tpl, info, "subs", "vtt");
+        fs::path base_stem = (base_dir / rel_dummy).replace_extension();
+        fs::create_directories(base_stem.parent_path(), ec);
+        std::vector<std::string> chosen_langs;
+        for (const auto& st : chosen) chosen_langs.push_back(st.lang);
+        fs::path stem_path = resolve_subs_only_stem(base_stem, chosen_langs, opts.write_info_json);
+
+        std::vector<std::pair<std::string, std::string>> written_subs;
+        fs::path first_vtt;
+        int64_t total_sz = 0;
+        for (const auto& st : chosen) {
+            auto sr = client.fetch(st.url);
+            if (sr.status == 429) throw std::runtime_error("Subtitle request rate-limited (HTTP 429).");
+            if (sr.status != 200) continue;
+            auto cues = SponsorAndSubs::parse_vtt_cues(sr.text());
+            if (cues.empty()) continue;
+            std::string vtt_text = SponsorAndSubs::format_vtt(cues);
+            fs::path vtt_cand = stem_path;
+            vtt_cand += "." + sanitize_filename(st.lang) + ".vtt";
+            fs::path vtt_path = unique_destination_path(vtt_cand);
+            write_file_atomic_noreplace(vtt_path, vtt_text.data(), vtt_text.size());
+            if (first_vtt.empty()) first_vtt = vtt_path;
+            total_sz += (int64_t)vtt_text.size();
+            written_subs.push_back({st.lang, vtt_path.filename().string()});
+        }
+        if (first_vtt.empty()) throw std::runtime_error("Subtitle download returned no cues.");
+        if (cb.on_info) cb.on_info(info, "subs", "vtt", first_vtt);
+        if (opts.write_info_json) write_sidecar_info(stem_path, nullptr, written_subs);
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (cb.on_done) cb.on_done(first_vtt, total_sz, secs);
+        return first_vtt;
+    }
 
     SelectedPair sel = select_formats(info.formats, opts);
     bool is_audio_out = opts.audio_only || (sel.video == nullptr);
@@ -278,21 +516,14 @@ inline fs::path download_single_item(
         }
     }
 
-    fs::path base_dir = expand_tilde(opts.output_dir.empty() ? settings.folder : opts.output_dir);
-    if (settings.site_folders && !info.site.empty()) base_dir /= sanitize_filename(info.site);
-    if (settings.playlist_folders && !opts.playlist_title.empty()) base_dir /= sanitize_filename(opts.playlist_title);
-    std::error_code ec;
-    fs::create_directories(base_dir, ec);
-
     std::string rel_name = render_template(opts.filename_tpl.empty() ? settings.tpl : opts.filename_tpl, info, sel.display_quality(), target_ext);
-    fs::path final_path = base_dir / rel_name;
-    if (fs::exists(final_path)) {
-        std::string stem = final_path.stem().string(), ex = final_path.extension().string();
-        for (int n = 2; n < 1000; ++n) {
-            fs::path cand = final_path.parent_path() / (stem + " (" + std::to_string(n) + ")" + ex);
-            if (!fs::exists(cand)) { final_path = cand; break; }
+    std::vector<std::string> planned_sub_langs;
+    if (opts.download_subs && opts.external_subs && !info.subtitles.empty()) {
+        for (const auto& st : choose_subtitles(info.subtitles, opts.sub_langs)) {
+            planned_sub_langs.push_back(st.lang);
         }
     }
+    fs::path final_path = resolve_download_path(base_dir / rel_name, planned_sub_langs, opts.write_info_json);
 
     if (cb.on_info) cb.on_info(info, sel.display_quality(), target_ext, final_path);
 
@@ -345,6 +576,8 @@ inline fs::path download_single_item(
             write_file_atomic(dest, out.data(), out.size());
             base_sec = segs[first_i].start_sec;
             return true;
+        } catch (const RateLimitException&) {
+            throw;
         } catch (...) {
             return false;
         }
@@ -441,9 +674,9 @@ inline fs::path download_single_item(
 
     std::vector<std::pair<std::string, std::vector<Chapter>>> dl_subs;
     if (opts.download_subs && !info.subtitles.empty()) {
-        for (const auto& st : info.subtitles) {
-            if (opts.sub_langs != "all" && opts.sub_langs.find(st.lang) == std::string::npos) continue;
+        for (const auto& st : choose_subtitles(info.subtitles, opts.sub_langs)) {
             auto sr = client.fetch(st.url);
+            if (sr.status == 429) throw std::runtime_error("Subtitle request rate-limited (HTTP 429).");
             if (sr.status == 200) {
                 auto cues = SponsorAndSubs::parse_vtt_cues(sr.text());
                 if (!cues.empty()) dl_subs.push_back({st.lang, std::move(cues)});
@@ -489,6 +722,7 @@ inline fs::path download_single_item(
     if (!has_v && has_a && ak == "mp4" && opts.target_format.empty() && target_ext != "m4a" && target_ext != "mp4") {
         target_ext = "m4a";
         final_path.replace_extension(".m4a");
+        final_path = resolve_download_path(final_path, planned_sub_langs, opts.write_info_json);
     }
 
     fs::path staged_final = job_dir / ("output." + target_ext);
@@ -569,6 +803,7 @@ inline fs::path download_single_item(
             if (target_ext != want_ext) {
                 target_ext = want_ext;
                 final_path.replace_extension("." + want_ext);
+                final_path = resolve_download_path(final_path, planned_sub_langs, opts.write_info_json);
                 staged_final = job_dir / ("output." + want_ext);
             }
         } else if (!can_webm && target_ext == "webm") {
@@ -579,6 +814,25 @@ inline fs::path download_single_item(
 
     int64_t final_sz = commit_file_verified(staged_final, final_path);
     SponsorAndSubs::set_origin_xattr(final_path, info.webpage_url);
+
+    std::vector<std::pair<std::string, std::string>> written_subs;
+    if (opts.external_subs && !dl_subs.empty()) {
+        fs::path stem = final_path;
+        stem.replace_extension();
+        for (const auto& [lg, cues] : dl_subs) {
+            std::string vtt_text = SponsorAndSubs::format_vtt(cues);
+            fs::path vtt_cand = stem;
+            vtt_cand += "." + sanitize_filename(lg) + ".vtt";
+            fs::path vtt_path = unique_destination_path(vtt_cand);
+            write_file_atomic_noreplace(vtt_path, vtt_text.data(), vtt_text.size());
+            written_subs.push_back({lg, vtt_path.filename().string()});
+        }
+    }
+    if (opts.write_info_json) {
+        fs::path stem = final_path;
+        stem.replace_extension();
+        write_sidecar_info(stem, &final_path, written_subs);
+    }
 
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (cb.on_done) cb.on_done(final_path, final_sz, secs);

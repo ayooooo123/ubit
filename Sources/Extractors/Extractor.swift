@@ -4,6 +4,13 @@ public protocol SiteExtractor: Sendable {
     var name: String { get }
     func matches(url: URL) -> Bool
     func extract(url: URL, client: HTTPClient) async throws -> MediaInfo
+    func extract(url: URL, client: HTTPClient, subsOnly: Bool) async throws -> MediaInfo
+}
+
+public extension SiteExtractor {
+    func extract(url: URL, client: HTTPClient, subsOnly: Bool) async throws -> MediaInfo {
+        try await extract(url: url, client: client)
+    }
 }
 
 public enum ExtractorError: LocalizedError {
@@ -11,6 +18,7 @@ public enum ExtractorError: LocalizedError {
     case notFound(String)
     case drmProtected
     case loginRequired(String)
+    case rateLimited(String)
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +26,7 @@ public enum ExtractorError: LocalizedError {
         case .notFound(let m): return m
         case .drmProtected: return "This media is protected by DRM and can't be downloaded."
         case .loginRequired(let site): return "\(site) asked to sign in. Open uBit's Browser (⌘B) and sign in to \(site), or pass --cookies."
+        case .rateLimited(let m): return m
         }
     }
 }
@@ -161,6 +170,7 @@ public enum ExtractorRegistry {
         MixcloudExtractor(),
         DailymotionExtractor(),
         RumbleExtractor(),
+        BitChuteExtractor(),
         SubstackExtractor(),
         OdyseeExtractor(),
         InternetArchiveExtractor(),
@@ -186,7 +196,12 @@ public enum ExtractorRegistry {
         Array(Set(extractors.map(\.name))).sorted()
     }
 
-    public static func extract(url rawInput: String, client: HTTPClient) async throws -> MediaInfo {
+    public static func extract(
+        url rawInput: String,
+        client: HTTPClient,
+        subsOnly: Bool = false,
+        customExtractors: [SiteExtractor]? = nil
+    ) async throws -> MediaInfo {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         // Support plain search queries via YouTube search (`ytsearch:` or non-URL string)
         if trimmed.hasPrefix("ytsearch:") {
@@ -253,13 +268,23 @@ public enum ExtractorRegistry {
         }
 
         // Dedicated site extractors
-        for ext in extractors where ext.matches(url: parsedURL) {
+        let activeExtractors = customExtractors ?? extractors
+        for ext in activeExtractors where ext.matches(url: parsedURL) {
             do {
-                let info = try await ext.extract(url: parsedURL, client: client)
-                if !info.formats.isEmpty || !info.entries.isEmpty || info.isDRM {
+                let info = try await ext.extract(url: parsedURL, client: client, subsOnly: subsOnly)
+                if !info.formats.isEmpty || !info.entries.isEmpty || !info.subtitles.isEmpty || info.isDRM {
                     return info
                 }
             } catch let e as ExtractorError {
+                throw e
+            } catch let e as HTTPError {
+                if case .rateLimited = e {
+                    throw e
+                }
+                if let fallback = try? await GenericExtractor.extract(url: parsedURL, client: client),
+                   !fallback.formats.isEmpty {
+                    return fallback
+                }
                 throw e
             } catch {
                 // Fall back to generic HTML/manifest extractor if site-specific API changed

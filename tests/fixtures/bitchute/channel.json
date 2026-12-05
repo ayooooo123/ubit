@@ -1,0 +1,9 @@
+{
+  "channel_id": "ChanID987654",
+  "channel_name": "sample_creator",
+  "description": "Public test channel.",
+  "url_slug": "sample_creator",
+  "thumbnail_url": "https://cdn.example.test/channels/ChanID987654.jpg",
+  "video_count": 3,
+  "subscriber_count": 4200
+}

@@ -36,7 +36,7 @@ npx skills add https://github.com/ayooooo123/ubit
 | SponsorBlock remove / chapters | $19 Pro paywall | **Free (k-anonymous SHA-256 prefix API)** |
 | Channel & playlist subscriptions | $19 Pro paywall | **Free (`ubit subs` + UI tab)** |
 | Native zero-FFmpeg conversion | MP4 & M4A only | **MP4, M4A, MOV, WAV, AIFF, FLAC** |
-| Built-in site extractors | 31 | **36 (+ Substack, Mastodon, GitHub, Coub, 9GAG)** |
+| Built-in site extractors | 31 | **37 (+ BitChute, Substack, Mastodon, GitHub, Coub, 9GAG)** |
 | Browser cookie import | Built-in WebView or file | **Built-in WebView, Firefox SQLite, Netscape file** |
 
 ---

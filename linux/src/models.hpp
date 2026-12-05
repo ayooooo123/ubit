@@ -9,6 +9,10 @@
 #include <set>
 #include <sys/stat.h>
 #include <cerrno>
+#include <cstdio>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 namespace ubit {
 
@@ -557,6 +561,119 @@ inline void write_file_atomic(const fs::path& p, const void* data, size_t len) {
         if (len > 0) commit_file_verified(tmp, p);
         else ::unlink(tmp.c_str());
     }
+}
+
+inline void write_file_atomic_noreplace(
+    const fs::path& p,
+    const void* data,
+    size_t len,
+    const std::function<void()>& before_publish = {}
+) {
+    std::error_code ec;
+    if (!p.parent_path().empty()) fs::create_directories(p.parent_path(), ec);
+
+    auto write_all_fd = [&](int fd) -> bool {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t nw = ::write(fd, (const uint8_t*)data + off, len - off);
+            if (nw < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (nw == 0) return false;
+            off += (size_t)nw;
+        }
+        return true;
+    };
+
+    static std::atomic<uint64_t> tmp_seq{0};
+#ifdef __wasi__
+    const uint64_t pid = 0;
+#else
+    const uint64_t pid = (uint64_t)::getpid();
+#endif
+
+    fs::path tmp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        uint64_t seq = ++tmp_seq;
+        tmp = p;
+        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq) + "." + std::to_string(attempt);
+        fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd >= 0) break;
+        if (errno != EEXIST) throw std::runtime_error("Cannot write " + p.string());
+    }
+    if (fd < 0) throw std::runtime_error("Cannot allocate staging file for " + p.string());
+
+    struct TmpGuard {
+        fs::path path;
+        bool active = true;
+        ~TmpGuard() { if (active && !path.empty()) ::unlink(path.c_str()); }
+    } guard{tmp, true};
+
+    if (!write_all_fd(fd)) {
+        ::close(fd);
+        throw std::runtime_error("Disk write failed: " + p.string());
+    }
+    ::fsync(fd);
+    ::close(fd);
+
+    if (before_publish) before_publish();
+
+#if defined(__linux__) && defined(SYS_renameat2)
+    {
+#ifndef RENAME_NOREPLACE
+        constexpr unsigned int kRenameNoReplace = 1u << 0;
+#else
+        constexpr unsigned int kRenameNoReplace = RENAME_NOREPLACE;
+#endif
+        if (::syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, p.c_str(), kRenameNoReplace) == 0) {
+            guard.active = false;
+            return;
+        }
+        if (errno == EEXIST) {
+            throw std::runtime_error("Destination already exists: " + p.string());
+        }
+    }
+#elif defined(__APPLE__)
+    {
+        if (::renamex_np(tmp.c_str(), p.c_str(), RENAME_EXCL) == 0) {
+            guard.active = false;
+            return;
+        }
+        if (errno == EEXIST) {
+            throw std::runtime_error("Destination already exists: " + p.string());
+        }
+    }
+#endif
+
+    if (::link(tmp.c_str(), p.c_str()) == 0) {
+        return; // guard unlinks tmp
+    }
+    int lerr = errno;
+    if (lerr == EEXIST) {
+        throw std::runtime_error("Destination already exists: " + p.string());
+    }
+    if (lerr != EPERM && lerr != EOPNOTSUPP && lerr != ENOSYS && lerr != EXDEV && lerr != EINVAL
+#ifdef ENOTSUP
+        && lerr != ENOTSUP
+#endif
+    ) {
+        throw std::runtime_error("Cannot publish " + p.string() + ": " + std::strerror(lerr));
+    }
+
+    int dfd = ::open(p.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (dfd < 0) {
+        if (errno == EEXIST) throw std::runtime_error("Destination already exists: " + p.string());
+        throw std::runtime_error("Cannot write " + p.string());
+    }
+    if (!write_all_fd(dfd)) {
+        ::close(dfd);
+        ::unlink(p.c_str());
+        throw std::runtime_error("Disk write failed: " + p.string());
+    }
+    ::fsync(dfd);
+    ::close(dfd);
 }
 
 // MARK: - Settings

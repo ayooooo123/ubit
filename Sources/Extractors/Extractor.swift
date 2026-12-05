@@ -161,6 +161,7 @@ public enum ExtractorRegistry {
         MixcloudExtractor(),
         DailymotionExtractor(),
         RumbleExtractor(),
+        BitChuteExtractor(),
         SubstackExtractor(),
         OdyseeExtractor(),
         InternetArchiveExtractor(),

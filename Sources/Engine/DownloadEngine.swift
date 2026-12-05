@@ -10,6 +10,8 @@ public struct DownloadRequestOptions: Sendable {
     public var downloadSubtitles: Bool = false
     public var subtitleLangs: String = "en"
     public var externalSubtitles: Bool = false
+    public var subsOnly: Bool = false
+    public var writeInfoJSON: Bool = false
     public var section: SectionRange?
     public var sponsorMode: String = "keep" // "keep", "mark", "remove"
     public var sponsorCategories: String = "default"
@@ -102,8 +104,21 @@ public enum FormatSelector {
             if let a = pickBestAudio(from: formats, preferAAC: options.preferCompatible) {
                 return SelectedStreams(video: nil, audio: a)
             }
-            // Fallback: muxed stream and strip video track during MP4 mux
-            return SelectedStreams(video: nil, audio: formats.first)
+            // Fallback: pick the smallest muxed stream with audio and strip video track during MP4 mux
+            let withAudio = formats.filter { $0.hasAudio }
+            let pool = withAudio.isEmpty ? formats : withAudio
+            let smallest = pool.min { lhs, rhs in
+                if options.preferCompatible && lhs.isNativeMP4 != rhs.isNativeMP4 {
+                    return lhs.isNativeMP4
+                }
+                let lh = lhs.height ?? Int.max
+                let rh = rhs.height ?? Int.max
+                if lh != rh { return lh < rh }
+                let ls = lhs.filesize ?? lhs.bitrate ?? Int64.max
+                let rs = rhs.filesize ?? rhs.bitrate ?? Int64.max
+                return ls < rs
+            }
+            return SelectedStreams(video: nil, audio: smallest ?? formats.first)
         }
 
         // 3. Video mode with max quality ceiling + codec preference
@@ -262,6 +277,74 @@ public final class DownloadEngine: @unchecked Sendable {
             info.title = customTitle
         }
 
+        // Compute output directory from folder rules
+        var baseDir = URL(fileURLWithPath: ((options.outputDir ?? settings.folder) as NSString).expandingTildeInPath, isDirectory: true)
+        if settings.siteFolders && !info.site.isEmpty {
+            baseDir.appendPathComponent(FormatHelpers.sanitizeFilename(info.site), isDirectory: true)
+        }
+        if settings.playlistFolders, let plTitle = options.playlistTitle, !plTitle.isEmpty {
+            baseDir.appendPathComponent(FormatHelpers.sanitizeFilename(plTitle), isDirectory: true)
+        }
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+
+        // Fast path: `--subs-only` fetches only subtitle sidecars without downloading media bytes
+        if options.subsOnly {
+            let chosenSubs = chooseSubtitles(available: info.subtitles, langSpec: options.subtitleLangs)
+            guard !chosenSubs.isEmpty else {
+                throw NSError(domain: "DownloadEngine", code: 41, userInfo: [NSLocalizedDescriptionKey: "No matching subtitles available for this link."])
+            }
+            let relDummy = FormatHelpers.renderTemplate(
+                options.filenameTemplate ?? settings.template,
+                info: info,
+                quality: "subs",
+                ext: "vtt"
+            )
+            let stemURL = baseDir.appendingPathComponent(relDummy).deletingPathExtension()
+            try FileManager.default.createDirectory(at: stemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            var writtenSubs: [(lang: String, url: URL, bytes: Int64)] = []
+            for sub in chosenSubs {
+                if let (subText, _) = try? await client.fetchText(url: sub.url) {
+                    let cues = SponsorAndSubtitles.parseSubtitleCues(subText)
+                    guard !cues.isEmpty else { continue }
+                    let vttText = SponsorAndSubtitles.formatWebVTT(cues)
+                    let safeLang = FormatHelpers.sanitizeFilename(sub.lang)
+                    let vttURL = uniqueDestinationURL(URL(fileURLWithPath: "\(stemURL.path).\(safeLang).vtt"))
+                    try vttText.write(to: vttURL, atomically: true, encoding: .utf8)
+                    let sz = (try? FileManager.default.attributesOfItem(atPath: vttURL.path)[.size] as? Int64) ?? Int64(vttText.utf8.count)
+                    writtenSubs.append((sub.lang, vttURL, sz))
+                }
+            }
+            guard let firstSub = writtenSubs.first else {
+                throw NSError(domain: "DownloadEngine", code: 42, userInfo: [NSLocalizedDescriptionKey: "Subtitle download returned no cues."])
+            }
+
+            onEvent?(.info(
+                title: info.title,
+                site: info.site,
+                quality: "subs",
+                ext: "vtt",
+                path: firstSub.url.path,
+                isLive: false,
+                thumbnail: info.thumbnail,
+                duration: info.duration
+            ))
+
+            if options.writeInfoJSON {
+                writeSidecarInfoJSON(
+                    info: info,
+                    stemPath: stemURL.path,
+                    mediaURL: nil,
+                    writtenSubs: writtenSubs.map { ($0.lang, $0.url.lastPathComponent) }
+                )
+            }
+
+            let totalBytes = writtenSubs.reduce(Int64(0)) { $0 + $1.bytes }
+            let elapsed = ProcessInfo.processInfo.systemUptime - startedTime
+            onEvent?(.done(path: firstSub.url.path, size: totalBytes, seconds: elapsed))
+            return firstSub.url
+        }
+
         var selected = try FormatSelector.select(from: info.formats, options: options)
         let isAudioOut = options.audioOnly || (selected.video == nil)
         let targetExt: String
@@ -277,16 +360,6 @@ public final class DownloadEngine: @unchecked Sendable {
                 targetExt = settings.videoFormat.lowercased()
             }
         }
-
-        // Compute output path from template & folder rules
-        var baseDir = URL(fileURLWithPath: ((options.outputDir ?? settings.folder) as NSString).expandingTildeInPath, isDirectory: true)
-        if settings.siteFolders && !info.site.isEmpty {
-            baseDir.appendPathComponent(FormatHelpers.sanitizeFilename(info.site), isDirectory: true)
-        }
-        if settings.playlistFolders, let plTitle = options.playlistTitle, !plTitle.isEmpty {
-            baseDir.appendPathComponent(FormatHelpers.sanitizeFilename(plTitle), isDirectory: true)
-        }
-        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
 
         let relName = FormatHelpers.renderTemplate(
             options.filenameTemplate ?? settings.template,
@@ -608,12 +681,26 @@ public final class DownloadEngine: @unchecked Sendable {
         }
 
         // Write external .vtt subtitle sidecars if requested
+        var writtenSubFiles: [(lang: String, file: String)] = []
         if options.externalSubtitles {
             let base = finalURL.deletingPathExtension().path
             for (lang, cues) in downloadedSubTracks {
-                let vttURL = URL(fileURLWithPath: "\(base).\(lang).vtt")
-                try? SponsorAndSubtitles.formatWebVTT(cues).write(to: vttURL, atomically: true, encoding: .utf8)
+                let safeLang = FormatHelpers.sanitizeFilename(lang)
+                let vttURL = URL(fileURLWithPath: "\(base).\(safeLang).vtt")
+                if (try? SponsorAndSubtitles.formatWebVTT(cues).write(to: vttURL, atomically: true, encoding: .utf8)) != nil {
+                    writtenSubFiles.append((lang, vttURL.lastPathComponent))
+                }
             }
+        }
+
+        // Write .info.json metadata sidecar if requested
+        if options.writeInfoJSON {
+            writeSidecarInfoJSON(
+                info: info,
+                stemPath: finalURL.deletingPathExtension().path,
+                mediaURL: finalURL,
+                writtenSubs: writtenSubFiles
+            )
         }
 
         // Save sidecar .jpg thumbnail if requested
@@ -683,6 +770,44 @@ public final class DownloadEngine: @unchecked Sendable {
             }
         }
         return Array(byLang.values)
+    }
+
+    private func writeSidecarInfoJSON(
+        info: MediaInfo,
+        stemPath: String,
+        mediaURL: URL?,
+        writtenSubs: [(lang: String, file: String)]
+    ) {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        var obj: [String: Any] = [
+            "id": info.id,
+            "title": info.title,
+            "site": info.site,
+            "url": info.webpageURL,
+            "fetched_at": iso.string(from: Date()),
+            "tool": "ubit \(UBIT_VERSION)",
+        ]
+        if let author = info.author, !author.isEmpty { obj["author"] = author }
+        if let date = info.uploadDate, !date.isEmpty { obj["date"] = date }
+        if let dur = info.duration, dur.isFinite, dur > 0 { obj["duration_seconds"] = dur }
+        if let desc = info.description, !desc.isEmpty { obj["description"] = desc }
+        if let thumb = info.thumbnail, !thumb.isEmpty { obj["thumbnail"] = thumb }
+        if let mediaURL {
+            let sz = (try? FileManager.default.attributesOfItem(atPath: mediaURL.path)[.size] as? Int64) ?? 0
+            obj["media"] = [
+                "file": mediaURL.lastPathComponent,
+                "format": mediaURL.pathExtension.lowercased(),
+                "bytes": sz,
+            ]
+        }
+        if !writtenSubs.isEmpty {
+            obj["transcripts"] = writtenSubs.map { ["lang": $0.lang, "file": $0.file] }
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+            let jsonURL = URL(fileURLWithPath: "\(stemPath).info.json")
+            try? data.write(to: jsonURL, options: .atomic)
+        }
     }
 
     private func uniqueDestinationURL(_ candidate: URL) -> URL {

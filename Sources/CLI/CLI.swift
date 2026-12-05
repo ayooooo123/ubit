@@ -161,6 +161,12 @@ public enum CLIRunner {
                 opts.subtitleLangs = v
             case "--sub-files":
                 opts.externalSubtitles = true
+            case "--subs-only":
+                opts.subsOnly = true
+                opts.downloadSubtitles = true
+                opts.externalSubtitles = true
+            case "--info-json":
+                opts.writeInfoJSON = true
             case "-i", "--input":
                 guard let v = nextVal(a) else { return 2 }
                 inputFile = v
@@ -828,6 +834,8 @@ public enum CLIRunner {
               --best-codec              Allow AV1/VP9/Opus highest resolution
               --subs                    Download subtitles (--sub-langs en,de or all)
               --sub-files               Save .vtt beside video instead of muxing inside MP4
+              --subs-only               Download only .vtt subtitle sidecars without fetching media
+              --info-json               Write .info.json metadata sidecar beside saved file
           -i, --input FILE              Read URLs one per line (- reads stdin)
               --playlist / --no-playlist
               --items 1,3,5-7           Select specific playlist items
@@ -885,6 +893,8 @@ public enum CLIRunner {
         - `-a --to wav` — Extract 16-bit 44.1 kHz stereo PCM `.wav` natively via macOS AudioToolbox (zero FFmpeg) for ASR/transcription pipelines.
         - `-q <best|2160|1440|1080|720|480|360>` / `-f <vid+aid>` — Bound resolution or select exact stream IDs.
         - `--subs --sub-langs en --sub-files` — Download WebVTT `.vtt` subtitle sidecar files alongside media.
+        - `--subs-only --sub-langs en` — Download only WebVTT `.vtt` subtitle sidecar files without fetching video/audio bytes.
+        - `--info-json` — Write a `.info.json` metadata sidecar (URL, date, title, duration, transcripts) beside saved files.
         - `--sponsors-remove default` / `--sponsors-mark default` — Strip or chapter-mark SponsorBlock segments on YouTube.
         - `UBIT_CONFIG_DIR=/tmp/agent-ubit` — Environment variable to isolate settings, cookies, and state per agent sandbox.
 

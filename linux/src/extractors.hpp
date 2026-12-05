@@ -845,7 +845,7 @@ struct RumbleExtractor {
             if (auto dot = probe.rfind('.'); dot != std::string::npos && probe.find('/', dot) == std::string::npos) {
                 url_ext = strutil::to_lower(probe.substr(dot + 1));
             }
-            if (kind_low == "tar" || url_ext == "tar") return;
+            if (kind_low == "tar" || kind_low == "timeline" || url_ext == "tar") return;
             if (seen(seen_urls, url)) return;
 
             const Json& meta = item["meta"];
@@ -1822,6 +1822,291 @@ struct SubstackExtractor {
     }
 };
 
+// MARK: - BitChute (video + paginated channel listings)
+
+struct BitChuteExtractor {
+    static constexpr const char* kApiBase = "https://api.bitchute.com/api/beta";
+    static constexpr const char* kUnsupportedURLMessage =
+        "Unsupported BitChute URL. Supported forms are video URLs (https://www.bitchute.com/video/<id>/) and channel URLs (https://www.bitchute.com/channel/<slug-or-id>/).";
+    static constexpr const char* kNoVideosMessage = "This BitChute channel listed no videos.";
+
+    enum class RouteKind { None, Video, Channel, Unsupported };
+    struct Route {
+        RouteKind kind = RouteKind::None;
+        std::string id;
+        std::string error;
+    };
+
+    struct ChannelMeta {
+        std::string channel_id;
+        std::string name;
+        std::string slug;
+        std::string description;
+        std::string thumbnail;
+        int64_t subscriber_count = -1;
+        int video_count = -1;
+    };
+
+    static bool is_valid_id(const std::string& raw) {
+        if (raw.empty() || raw.size() > 128) return false;
+        for (unsigned char c : raw) {
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    static Route route(const ParsedURL& u) {
+        std::string host = strutil::to_lower(u.host);
+        if (host.empty()) return {};
+        if (host != "bitchute.com" && !(host.size() > 13 && host.compare(host.size() - 13, 13, ".bitchute.com") == 0)) {
+            return {};
+        }
+        if (host == "api.bitchute.com") return {};
+
+        std::vector<std::string> segs;
+        size_t pos = 0;
+        while (pos < u.path.size()) {
+            while (pos < u.path.size() && u.path[pos] == '/') ++pos;
+            if (pos >= u.path.size()) break;
+            size_t end = u.path.find('/', pos);
+            if (end == std::string::npos) end = u.path.size();
+            segs.push_back(u.path.substr(pos, end - pos));
+            pos = end;
+        }
+        if (segs.size() < 2) return {RouteKind::Unsupported, "", kUnsupportedURLMessage};
+        std::string kind = strutil::to_lower(segs[0]);
+        if (kind == "video" || kind == "embed") {
+            return is_valid_id(segs[1])
+                ? Route{RouteKind::Video, segs[1], ""}
+                : Route{RouteKind::Unsupported, "", kUnsupportedURLMessage};
+        }
+        if (kind == "channel") {
+            return is_valid_id(segs[1])
+                ? Route{RouteKind::Channel, segs[1], ""}
+                : Route{RouteKind::Unsupported, "", kUnsupportedURLMessage};
+        }
+        return {RouteKind::Unsupported, "", kUnsupportedURLMessage};
+    }
+
+    static bool matches(const ParsedURL& u) {
+        return route(u).kind != RouteKind::None;
+    }
+
+    static double parse_duration(const Json& val) {
+        if (val.is_num()) {
+            double d = val.dbl();
+            return std::isfinite(d) && d > 0.0 ? d : 0.0;
+        }
+        if (!val.is_str()) return 0.0;
+        std::string s = strutil::trim(val.str());
+        if (s.empty()) return 0.0;
+        double ts = SectionRange::parse_ts(s);
+        return ts > 0.0 ? ts : 0.0;
+    }
+
+    static std::string parse_upload_date(const Json& val) {
+        if (!val.is_str()) return "";
+        std::string s = strutil::trim(val.str());
+        if (s.size() < 10) return "";
+        std::string d = s.substr(0, 10);
+        if (d[4] != '-' || d[7] != '-') return "";
+        const int idxs[] = {0, 1, 2, 3, 5, 6, 8, 9};
+        for (int i : idxs) if (d[(size_t)i] < '0' || d[(size_t)i] > '9') return "";
+        return d;
+    }
+
+    static std::string first_error(const Json& obj) {
+        if (!obj.is_obj() || !obj.has("errors") || !obj["errors"].is_arr() || obj["errors"].a.empty()) return "";
+        for (const auto& e : obj["errors"].a) {
+            if (e.is_obj() && e["message"].is_str()) {
+                std::string m = strutil::trim(e["message"].str());
+                if (!m.empty()) return "BitChute: " + m;
+            }
+        }
+        return "BitChute API returned an error.";
+    }
+
+    static MediaInfo parse_video(const std::string& video_json, const std::string& media_json, const std::string& fallback_id) {
+        Json vobj = Json::parse(video_json);
+        if (!vobj.is_obj()) throw std::runtime_error("Could not parse BitChute video JSON.");
+        if (std::string err = first_error(vobj); !err.empty()) throw std::runtime_error(err);
+
+        Json mobj = Json::parse(media_json);
+        if (!mobj.is_obj()) throw std::runtime_error("Could not parse BitChute media JSON.");
+        if (std::string err = first_error(mobj); !err.empty()) throw std::runtime_error(err);
+
+        std::string media_url = mobj["media_url"].str();
+        if (media_url.rfind("https://", 0) != 0 && media_url.rfind("http://", 0) != 0) {
+            throw std::runtime_error("BitChute returned no playable media URL for " + fallback_id + ".");
+        }
+
+        std::string vid = vobj["video_id"].str();
+        if (vid.empty()) vid = fallback_id;
+        std::string title = strutil::trim(vobj["video_name"].str());
+        if (title.empty()) title = vid;
+
+        MediaInfo info;
+        info.id = vid;
+        info.title = title;
+        info.site = "BitChute";
+        info.webpage_url = "https://www.bitchute.com/video/" + vid + "/";
+        if (vobj["channel"].is_obj()) info.author = strutil::trim(vobj["channel"]["channel_name"].str());
+        info.upload_date = parse_upload_date(vobj["date_published"]);
+        info.description = strutil::trim(vobj["description"].str());
+        info.duration = parse_duration(vobj["duration"]);
+        info.thumbnail = vobj["thumbnail_url"].str();
+
+        std::string ext = "mp4";
+        ParsedURL mu = ParsedURL::parse(media_url);
+        if (auto dot = mu.path.rfind('.'); dot != std::string::npos && dot + 1 < mu.path.size()) {
+            ext = strutil::to_lower(mu.path.substr(dot + 1));
+        }
+        MediaFormat f;
+        f.id = ext;
+        f.url = media_url;
+        f.ext = ext;
+        f.proto = "http";
+        f.vcodec = "avc1";
+        f.acodec = "mp4a";
+        info.formats.push_back(std::move(f));
+        return info;
+    }
+
+    static ChannelMeta parse_channel(const std::string& raw_json) {
+        Json obj = Json::parse(raw_json);
+        if (!obj.is_obj()) throw std::runtime_error("Could not parse BitChute channel JSON.");
+        if (std::string err = first_error(obj); !err.empty()) throw std::runtime_error(err);
+        std::string cid = obj["channel_id"].str();
+        if (!is_valid_id(cid)) throw std::runtime_error("BitChute channel response is missing channel_id.");
+        ChannelMeta m;
+        m.channel_id = cid;
+        m.name = strutil::trim(obj["channel_name"].str());
+        if (m.name.empty()) m.name = cid;
+        m.slug = strutil::trim(obj["url_slug"].str());
+        if (m.slug.empty()) m.slug = cid;
+        m.description = strutil::trim(obj["description"].str());
+        m.thumbnail = obj["thumbnail_url"].str();
+        if (obj["subscriber_count"].is_num()) m.subscriber_count = obj["subscriber_count"].i64();
+        if (obj["video_count"].is_num()) m.video_count = (int)obj["video_count"].i64();
+        return m;
+    }
+
+    static std::vector<PlaylistEntry> parse_channel_videos_page(const std::string& raw_json, const std::string& default_author = "") {
+        Json obj = Json::parse(raw_json);
+        if (!obj.is_obj()) throw std::runtime_error("Could not parse BitChute channel videos JSON.");
+        if (std::string err = first_error(obj); !err.empty()) throw std::runtime_error(err);
+        if (!obj.has("videos") || !obj["videos"].is_arr()) {
+            throw std::runtime_error("BitChute channel videos response is missing videos array.");
+        }
+        std::vector<PlaylistEntry> out;
+        for (const auto& v : obj["videos"].a) {
+            if (!v.is_obj()) continue;
+            std::string vid = v["video_id"].str();
+            if (!is_valid_id(vid)) continue;
+            PlaylistEntry e;
+            e.id = vid;
+            e.title = strutil::trim(v["video_name"].str());
+            if (e.title.empty()) e.title = vid;
+            e.url = "https://www.bitchute.com/video/" + vid + "/";
+            e.duration = parse_duration(v["duration"]);
+            e.thumbnail = v["thumbnail_url"].str();
+            e.author = v["channel"].is_obj() ? strutil::trim(v["channel"]["channel_name"].str()) : "";
+            if (e.author.empty()) e.author = default_author;
+            e.upload_date = parse_upload_date(v["date_published"]);
+            if (v["view_count"].is_num()) e.view_count = v["view_count"].i64();
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+
+    template <typename FetchChannelFn, typename FetchPageFn, typename DelayFn>
+    static MediaInfo list_channel(
+        const std::string& id_or_slug,
+        FetchChannelFn&& fetch_channel,
+        FetchPageFn&& fetch_page,
+        DelayFn&& delay,
+        int max_pages = 200,
+        int page_size = 50
+    ) {
+        ChannelMeta meta = parse_channel(fetch_channel(id_or_slug));
+        std::vector<PlaylistEntry> entries;
+        std::set<std::string> seen;
+        int offset = 0;
+        for (int page = 0; page < max_pages; ++page) {
+            if (page > 0) delay();
+            auto page_entries = parse_channel_videos_page(fetch_page(meta.channel_id, page_size, offset), meta.name);
+            if (page_entries.empty()) break;
+            int added = 0;
+            for (auto& e : page_entries) {
+                if (seen.insert(e.id).second) {
+                    entries.push_back(std::move(e));
+                    ++added;
+                }
+            }
+            if ((int)page_entries.size() < page_size || added == 0) break;
+            offset += (int)page_entries.size();
+        }
+        if (entries.empty()) throw std::runtime_error(kNoVideosMessage);
+
+        MediaInfo info;
+        info.id = meta.channel_id;
+        info.title = meta.name;
+        info.site = "BitChute";
+        info.webpage_url = "https://www.bitchute.com/channel/" + meta.slug + "/";
+        info.author = meta.name;
+        info.description = meta.description;
+        info.thumbnail = meta.thumbnail;
+        if (meta.subscriber_count >= 0) {
+            info.subscriber_text = std::to_string(meta.subscriber_count) + (meta.subscriber_count == 1 ? " subscriber" : " subscribers");
+        }
+        info.entries = std::move(entries);
+        return info;
+    }
+
+    static std::string post_json(const HTTPClient& client, const std::string& endpoint, const Json& payload) {
+        auto r = client.fetch(std::string(kApiBase) + "/" + endpoint, "POST", {{"Content-Type", "application/json"}}, payload.dump(), false);
+        if (r.status < 200 || r.status >= 300) {
+            throw std::runtime_error("HTTP " + std::to_string(r.status) + " from BitChute");
+        }
+        return r.text();
+    }
+
+    static MediaInfo extract(const ParsedURL& u, const HTTPClient& client) {
+        Route rt = route(u);
+        if (rt.kind == RouteKind::None || rt.kind == RouteKind::Unsupported) {
+            throw std::runtime_error(rt.error.empty() ? kUnsupportedURLMessage : rt.error);
+        }
+        if (rt.kind == RouteKind::Video) {
+            Json req = Json::object();
+            req["video_id"] = rt.id;
+            std::string v_raw = post_json(client, "video", req);
+            std::string m_raw = post_json(client, "video/media", req);
+            return parse_video(v_raw, m_raw, rt.id);
+        }
+        return list_channel(
+            rt.id,
+            [&](const std::string& ident) {
+                Json req = Json::object();
+                req["channel_id"] = ident;
+                return post_json(client, "channel", req);
+            },
+            [&](const std::string& cid, int limit, int offset) {
+                Json req = Json::object();
+                req["channel_id"] = cid;
+                req["limit"] = (int64_t)limit;
+                req["offset"] = (int64_t)offset;
+                return post_json(client, "channel/videos", req);
+            },
+            []() {
+#ifndef __wasi__
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+#endif
+            }
+        );
+    }
+};
+
 // MARK: - Generic HTML5 / OpenGraph / JSON-LD / HLS / MP4 Extractor
 
 struct GenericExtractor {
@@ -2024,13 +2309,33 @@ class YouTubeExtractor {
                     for (const auto& e : entries) if (e.id == vid) { dup = true; break; }
                     if (!dup) {
                         std::string t = lv["metadata"]["lockupMetadataViewModel"]["title"]["content"].str();
-                        entries.push_back({vid, t.empty() ? vid : t, "https://www.youtube.com/watch?v=" + vid, 0.0, "https://i.ytimg.com/vi/" + vid + "/mqdefault.jpg", ""});
+                        double dur = 0.0;
+                        const Json& overlays = lv["contentImage"]["thumbnailViewModel"]["overlays"];
+                        if (overlays.is_arr()) {
+                            for (const auto& ov : overlays.a) {
+                                const Json& badges = ov["thumbnailBottomOverlayViewModel"]["badges"];
+                                if (!badges.is_arr()) continue;
+                                for (const auto& b : badges.a) {
+                                    std::string txt = b["thumbnailBadgeViewModel"]["text"].str();
+                                    if (txt.find(':') != std::string::npos) {
+                                        double p = SectionRange::parse_ts(txt);
+                                        if (p > 0.0) { dur = p; break; }
+                                    }
+                                }
+                                if (dur > 0.0) break;
+                            }
+                        }
+                        entries.push_back({vid, t.empty() ? vid : t, "https://www.youtube.com/watch?v=" + vid, dur, "https://i.ytimg.com/vi/" + vid + "/mqdefault.jpg", ""});
                     }
                 }
                 return;
             }
-            if (cont.empty() && node.has("continuationEndpoint")) {
-                cont = node["continuationEndpoint"]["continuationCommand"]["token"].str();
+            if (cont.empty()) {
+                if (node.has("continuationEndpoint")) {
+                    cont = node["continuationEndpoint"]["continuationCommand"]["token"].str();
+                } else if (node.has("continuationCommand")) {
+                    cont = node["continuationCommand"]["token"].str();
+                }
             }
             for (const auto& [_, v] : node.o) collect_items(v, entries, cont);
         } else if (node.is_arr()) {
@@ -2323,15 +2628,41 @@ public:
         }
         if (info.formats.empty()) throw std::runtime_error("YouTube: " + (last_reason.empty() ? "No playable non-DRM streams" : last_reason));
 
-        const Json& caps = watch_ipr.has("captions") ? watch_ipr["captions"] : meta_r["captions"];
-        const Json& tlist = caps["playerCaptionsTracklistRenderer"]["captionTracks"];
-        if (tlist.is_arr()) {
+        auto parse_captions = [](const Json& src) -> std::vector<SubtitleTrack> {
+            std::vector<SubtitleTrack> out;
+            if (!src.is_obj() || !src.has("captions")) return out;
+            const Json& tlist = src["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"];
+            if (!tlist.is_arr()) return out;
             for (const auto& ct : tlist.a) {
                 std::string burl = ct["baseUrl"].str();
                 std::string lang = ct["languageCode"].str();
                 if (burl.empty() || lang.empty()) continue;
                 if (burl.find("fmt=") == std::string::npos) burl += "&fmt=vtt";
-                info.subtitles.push_back({lang, ct["name"]["simpleText"].str(lang), burl, "vtt", ct["kind"].str() == "asr"});
+                std::string name = ct["name"]["simpleText"].str();
+                if (name.empty() && ct["name"]["runs"].is_arr() && !ct["name"]["runs"].a.empty()) {
+                    name = ct["name"]["runs"].at(0)["text"].str();
+                }
+                if (name.empty()) name = lang;
+                out.push_back({lang, name, burl, "vtt", ct["kind"].str() == "asr"});
+            }
+            return out;
+        };
+        auto all_xpe = [](const std::vector<SubtitleTrack>& tracks) -> bool {
+            if (tracks.empty()) return true;
+            for (const auto& t : tracks) if (t.url.find("exp=xpe") == std::string::npos) return false;
+            return true;
+        };
+
+        info.subtitles = parse_captions(chosen_resp);
+        if (all_xpe(info.subtitles)) {
+            auto watch_subs = parse_captions(watch_ipr);
+            if (!all_xpe(watch_subs)) {
+                info.subtitles = std::move(watch_subs);
+            } else {
+                Json ios_resp = call_player(client, vid, profiles[1], visitor_data);
+                auto ios_subs = parse_captions(ios_resp);
+                if (!ios_subs.empty()) info.subtitles = std::move(ios_subs);
+                else if (info.subtitles.empty()) info.subtitles = std::move(watch_subs);
             }
         }
         info.chapters = SponsorAndSubs::chapters_from_description(info.description, info.duration);
@@ -2345,7 +2676,7 @@ class ExtractorRegistry {
 public:
     static std::vector<std::string> site_names() {
         return {
-            "9GAG", "Bandcamp", "Bilibili", "Bluesky", "Coub", "Dailymotion", "Douyin",
+            "9GAG", "Bandcamp", "Bilibili", "BitChute", "Bluesky", "Coub", "Dailymotion", "Douyin",
             "Facebook", "GitHub", "Imgur", "Instagram", "Internet Archive", "Kick",
             "Kuaishou", "Loom", "Mastodon", "Mixcloud", "Odysee", "PeerTube", "Pinterest",
             "Reddit", "Rumble", "SoundCloud", "Streamable", "Substack", "TED", "Threads",
@@ -2673,6 +3004,9 @@ public:
         }
 
         // All remaining named sites route through specialized headers + GenericExtractor
+        if (BitChuteExtractor::matches(u)) {
+            return BitChuteExtractor::extract(u, client);
+        }
         if (SubstackExtractor::matches(u)) {
             return SubstackExtractor::extract(u, in, client);
         }

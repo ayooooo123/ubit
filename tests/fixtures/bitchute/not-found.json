@@ -1,0 +1,8 @@
+{
+  "errors": [
+    {
+      "context": "HTTP",
+      "message": "Not Found - Unable to locate missing_item"
+    }
+  ]
+}

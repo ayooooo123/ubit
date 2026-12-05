@@ -525,7 +525,7 @@ public struct RumbleExtractor: SiteExtractor {
             let surl = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
             let lowerKind = kind.lowercased()
             let urlExt = URL(string: surl)?.pathExtension.lowercased() ?? ""
-            if lowerKind == "tar" || urlExt == "tar" { return }
+            if lowerKind == "tar" || lowerKind == "timeline" || urlExt == "tar" { return }
 
             let meta = item["meta"] as? [String: Any]
             let metaW = (meta?["w"] as? NSNumber)?.intValue
@@ -1259,6 +1259,75 @@ public struct SubstackExtractor: SiteExtractor {
             throw ExtractorError.unsupported(msg)
         case .error(let msg):
             throw ExtractorError.notFound(msg)
+        }
+    }
+}
+
+// MARK: - BitChute
+
+public struct BitChuteExtractor: SiteExtractor {
+    public var name: String { "BitChute" }
+    public init() {}
+
+    public func matches(url: URL) -> Bool {
+        BitChuteParser.route(url: url) != nil
+    }
+
+    private static func postJSON(_ endpoint: String, payload: [String: Any], client: HTTPClient) async throws -> Data {
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await client.fetchData(
+            url: "\(BitChuteParser.apiBase)/\(endpoint)",
+            method: "POST",
+            headers: ["Content-Type": "application/json"],
+            body: body,
+            includeCookies: false
+        )
+        return data
+    }
+
+    public func extract(url: URL, client: HTTPClient) async throws -> MediaInfo {
+        guard let route = BitChuteParser.route(url: url) else {
+            throw ExtractorError.unsupported(BitChuteParser.unsupportedURLMessage)
+        }
+        do {
+            switch route {
+            case .unsupported(let message):
+                throw ExtractorError.unsupported(message)
+
+            case .video(let id):
+                let vData = try await Self.postJSON("video", payload: ["video_id": id], client: client)
+                let mData = try await Self.postJSON("video/media", payload: ["video_id": id], client: client)
+                switch BitChuteParser.parseVideo(videoData: vData, mediaData: mData, fallbackID: id) {
+                case .ok(let info):
+                    return info
+                case .notFound(let msg), .invalid(let msg):
+                    throw ExtractorError.notFound(msg)
+                }
+
+            case .channel(let idOrSlug):
+                return try await BitChuteParser.listChannel(
+                    idOrSlug: idOrSlug,
+                    fetchChannel: { ident in
+                        try await Self.postJSON("channel", payload: ["channel_id": ident], client: client)
+                    },
+                    fetchVideosPage: { channelID, limit, offset in
+                        try await Self.postJSON("channel/videos", payload: [
+                            "channel_id": channelID,
+                            "limit": limit,
+                            "offset": offset,
+                        ], client: client)
+                    },
+                    delay: {
+                        try await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                )
+            }
+        } catch let err as ExtractorError {
+            throw err
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ExtractorError.notFound(error.localizedDescription)
         }
     }
 }

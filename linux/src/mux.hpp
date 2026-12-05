@@ -2552,6 +2552,26 @@ struct SponsorAndSubs {
         return cues;
     }
 
+    static std::string format_vtt(const std::vector<Chapter>& cues) {
+        auto fmt_ts = [](double sec) -> std::string {
+            int64_t ms = (int64_t)std::llround(std::max(0.0, sec) * 1000.0);
+            int64_t h = ms / 3600000;
+            int64_t m = (ms % 3600000) / 60000;
+            int64_t s = (ms % 60000) / 1000;
+            int64_t f = ms % 1000;
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld.%03lld",
+                          (long long)h, (long long)m, (long long)s, (long long)f);
+            return std::string(buf);
+        };
+        std::string out = "WEBVTT\n\n";
+        for (const auto& c : cues) {
+            out += fmt_ts(c.start_time) + " --> " + fmt_ts(c.end_time) + "\n";
+            out += c.title + "\n\n";
+        }
+        return out;
+    }
+
     static void set_origin_xattr(const fs::path& file, const std::string& url) {
         if (!url.empty()) {
 #ifdef __linux__

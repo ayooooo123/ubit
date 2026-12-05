@@ -1,6 +1,6 @@
 ---
 name: ubit
-description: Download video, audio, subtitles, playlists, live streams, and byte-range clips from 35+ websites (YouTube, X/Twitter, SoundCloud, Vimeo, Twitch, Kick, Reddit, TikTok, Bilibili, Bluesky, Instagram, Bandcamp, Substack, etc.) using the ultra-small native `ubit` CLI with structured `--json` NDJSON output and zero-FFmpeg MP4/M4A/MOV/WAV/FLAC muxing.
+description: Download video, audio, subtitles, playlists, live streams, and byte-range clips from 35+ websites (YouTube, X/Twitter, SoundCloud, Vimeo, Twitch, Kick, Reddit, TikTok, Bilibili, Bluesky, Instagram, Bandcamp, BitChute, Substack, etc.) using the ultra-small native `ubit` CLI with structured `--json` NDJSON output and zero-FFmpeg MP4/M4A/MOV/WAV/FLAC muxing.
 ---
 
 # uBit Media Acquisition Skill
@@ -28,7 +28,8 @@ ubit info --json "<url>"
 - Check `isDRM` (`true` means Widevine/FairPlay encrypted — report immediately rather than retrying).
 - Check `entries` (non-empty for playlists, channels, sets, or `ytsearch:<query>` searches).
 - For Substack, a publication URL lists its free video and audio posts as `entries`, and uBit refuses subscriber-only posts. uBit waits about 1 s between Substack requests, so a large publication takes a while to list.
-- Check `subtitles` for human or ASR caption tracks (`--subs --sub-langs en --sub-files` downloads `.vtt` sidecars).
+- For BitChute, channel URLs list paginated video `entries` and video URLs resolve direct MP4 streams.
+- Check `subtitles` for human or ASR caption tracks (`--subs --sub-langs en --sub-files` downloads `.vtt` sidecars alongside media; `--subs-only --sub-langs en --info-json` fetches only `.vtt` transcripts and `.info.json` metadata without downloading media bytes).
 
 ### 2. Download a Video or Audio File Deterministically
 

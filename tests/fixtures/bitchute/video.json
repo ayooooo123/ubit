@@ -1,0 +1,14 @@
+{
+  "video_id": "SampleVid001",
+  "video_name": "Sample Talk About Signals",
+  "description": "A sample talk recorded for offline tests.",
+  "date_published": "2024-09-06T02:31:25.713357Z",
+  "duration": "43:40",
+  "thumbnail_url": "https://cdn.example.test/thumbs/SampleVid001.jpg",
+  "channel": {
+    "channel_id": "ChanID987654",
+    "channel_name": "sample_creator",
+    "url_slug": "sample_creator"
+  },
+  "view_count": 12345
+}

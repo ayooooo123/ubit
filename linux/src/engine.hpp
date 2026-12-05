@@ -372,7 +372,8 @@ inline void write_sidecar_info_json(
     const MediaInfo& info,
     const fs::path& stem_path,
     const fs::path* media_path,
-    const std::vector<std::pair<std::string, std::string>>& written_subs
+    const std::vector<std::pair<std::string, std::string>>& written_subs,
+    const std::function<void()>& before_publish = {}
 ) {
     Json j = Json::object();
     j["id"] = info.id;
@@ -411,7 +412,7 @@ inline void write_sidecar_info_json(
     if (fs::exists(json_path)) {
         throw std::runtime_error("Metadata sidecar already exists: " + json_path.string());
     }
-    write_file_atomic(json_path, dump.data(), dump.size());
+    write_file_atomic_noreplace(json_path, dump.data(), dump.size(), before_publish);
 }
 
 inline fs::path download_single_item(
@@ -477,7 +478,7 @@ inline fs::path download_single_item(
             fs::path vtt_cand = stem_path;
             vtt_cand += "." + sanitize_filename(st.lang) + ".vtt";
             fs::path vtt_path = unique_destination_path(vtt_cand);
-            write_file_atomic(vtt_path, vtt_text.data(), vtt_text.size());
+            write_file_atomic_noreplace(vtt_path, vtt_text.data(), vtt_text.size());
             if (first_vtt.empty()) first_vtt = vtt_path;
             total_sz += (int64_t)vtt_text.size();
             written_subs.push_back({st.lang, vtt_path.filename().string()});
@@ -823,7 +824,7 @@ inline fs::path download_single_item(
             fs::path vtt_cand = stem;
             vtt_cand += "." + sanitize_filename(lg) + ".vtt";
             fs::path vtt_path = unique_destination_path(vtt_cand);
-            write_file_atomic(vtt_path, vtt_text.data(), vtt_text.size());
+            write_file_atomic_noreplace(vtt_path, vtt_text.data(), vtt_text.size());
             written_subs.push_back({lg, vtt_path.filename().string()});
         }
     }

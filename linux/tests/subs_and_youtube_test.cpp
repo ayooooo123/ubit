@@ -529,11 +529,57 @@ int main() {
         write_sidecar_info_json(sample_info, tmp / "fresh", nullptr, {{"en", "fresh.en.vtt"}});
         assert(read_file_text(tmp / "fresh.info.json").find("\"id\"") != std::string::npos);
 
-        // Unwritable directory must throw on write_file_atomic
+        // TOCTOU race test: force a competing publish between the exists check and the atomic no-replace publish
+        {
+            fs::path race_dir = tmp / "race";
+            fs::create_directories(race_dir, ec);
+            MediaInfo loser_info = sample_info;
+            loser_info.id = "loser";
+            loser_info.title = "Loser Metadata";
+
+            MediaInfo winner_info = sample_info;
+            winner_info.id = "winner";
+            winner_info.title = "Winner Metadata";
+
+            bool hook_ran = false;
+            bool race_threw = false;
+            try {
+                write_sidecar_info_json(loser_info, race_dir / "shared", nullptr, {}, [&]() {
+                    hook_ran = true;
+                    // While loser's unique staging file is on disk, winner publishes the same stem
+                    write_sidecar_info_json(winner_info, race_dir / "shared", nullptr, {});
+                });
+            } catch (const std::exception&) {
+                race_threw = true;
+            }
+            assert(hook_ran);
+            assert(race_threw);
+
+            std::string final_json = read_file_text(race_dir / "shared.info.json");
+            assert(final_json.find("\"winner\"") != std::string::npos);
+            assert(final_json.find("\"loser\"") == std::string::npos);
+
+            // Verify zero leftover staging temp files remain in race_dir
+            int file_count = 0;
+            for (const auto& entry : fs::directory_iterator(race_dir)) {
+                ++file_count;
+                assert(entry.path().filename().string() == "shared.info.json");
+            }
+            assert(file_count == 1);
+        }
+
+        // Unwritable directory must throw on write_file_atomic_noreplace and write_file_atomic
         fs::path ro_dir = tmp / "readonly";
         fs::create_directories(ro_dir, ec);
         ::chmod(ro_dir.c_str(), 0500);
         bool write_threw = false;
+        try {
+            write_file_atomic_noreplace(ro_dir / "sample.info.json", "{}", 2);
+        } catch (const std::exception&) {
+            write_threw = true;
+        }
+        assert(write_threw);
+        write_threw = false;
         try {
             write_file_atomic(ro_dir / "sample.info.json", "{}", 2);
         } catch (const std::exception&) {

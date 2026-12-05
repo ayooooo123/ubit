@@ -9,6 +9,73 @@ public struct SniffedMediaItem: Identifiable, Hashable, Sendable {
     public var kind: String     // "HLS", "DASH", "MP4", "WEBM", "AUDIO"
     public var title: String
     public var pageURL: String
+    public var frameURL: String
+    public var frameOrigin: String?
+    public var contentType: String?
+
+    public init(
+        url: String,
+        kind: String,
+        title: String,
+        pageURL: String,
+        frameURL: String = "",
+        frameOrigin: String? = nil,
+        contentType: String? = nil
+    ) {
+        self.url = url
+        self.kind = kind
+        self.title = title
+        self.pageURL = pageURL
+        self.frameURL = frameURL
+        self.frameOrigin = frameOrigin
+        self.contentType = contentType
+    }
+
+    public static func isGenericTitle(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if t.isEmpty { return true }
+        return [
+            "browser", "player", "video player", "stream", "video",
+            "embed", "watch", "untitled", "loading", "loading...", "loading…"
+        ].contains(t)
+    }
+
+    public static func resolveTitle(itemTitle: String, livePageTitle: String?, fallbackURL: String) -> String {
+        let live = (livePageTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = itemTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !live.isEmpty && !isGenericTitle(live) && (current.isEmpty || isGenericTitle(current)) {
+            return live
+        }
+        if !current.isEmpty { return current }
+        if !live.isEmpty { return live }
+        let last = URL(string: fallbackURL)?.deletingPathExtension().lastPathComponent ?? ""
+        return last.isEmpty ? "Stream" : last
+    }
+
+    public func makeDownloadOptions(
+        settings: Settings,
+        livePageTitle: String? = nil,
+        userAgent: String? = nil
+    ) -> DownloadRequestOptions {
+        var opts = DownloadRequestOptions.from(settings: settings)
+        let cleanFrame = frameURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanFrame.hasPrefix("http://") || cleanFrame.hasPrefix("https://") {
+            opts.referer = cleanFrame
+        } else {
+            opts.referer = pageURL
+        }
+        if let rawOrigin = frameOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawOrigin.isEmpty, rawOrigin != "null" {
+            opts.extraHeaders["Origin"] = rawOrigin
+        }
+        opts.userAgent = (userAgent?.isEmpty == false) ? userAgent : HTTPClient.defaultBrowserUA
+        opts.cookieSource = "builtin"
+        opts.customTitle = Self.resolveTitle(itemTitle: title, livePageTitle: livePageTitle, fallbackURL: url)
+        opts.useCookieSession = true
+        opts.capturedFromBrowser = true
+        opts.sourcePageURL = pageURL
+        return opts
+    }
 }
 
 @MainActor
@@ -40,35 +107,129 @@ public final class BrowserModel: ObservableObject {
         webView?.load(URLRequest(url: u))
     }
 
-    public func addDetected(url: String, kind: String) {
+    public func updatePageTitle(_ rawTitle: String) {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pageTitle = trimmed
+        guard !SniffedMediaItem.isGenericTitle(trimmed) else { return }
+        for i in detectedMedia.indices where detectedMedia[i].pageURL == addressText && SniffedMediaItem.isGenericTitle(detectedMedia[i].title) {
+            detectedMedia[i].title = trimmed
+        }
+    }
+
+    public func addDetected(
+        url: String,
+        kind: String,
+        frameURL: String = "",
+        frameOrigin: String? = nil,
+        contentType: String? = nil
+    ) {
         guard url.hasPrefix("http://") || url.hasPrefix("https://") else { return }
         // Ignore tiny tracking pixels or segment fragments when master playlist is already captured
         let low = url.lowercased()
         if low.contains("doubleclick.net") || low.contains("googlesyndication") || low.contains("/pagead/") { return }
-        if (low.hasSuffix(".ts") || low.contains(".m4s?")) && detectedMedia.contains(where: { $0.kind == "HLS" || $0.kind == "DASH" }) {
+        if (low.hasSuffix(".ts") || low.contains(".ts?") || low.hasSuffix(".m4s") || low.contains(".m4s?"))
+            && detectedMedia.contains(where: { $0.kind == "HLS" || $0.kind == "DASH" }) {
             return
         }
-        guard !detectedMedia.contains(where: { $0.url == url }) else { return }
-        let cleanPageTitle = pageTitle.isEmpty ? (URL(string: url)?.lastPathComponent ?? "Stream") : pageTitle
+
+        let liveTitle = currentLiveTitle(forPageURL: addressText)
+        let resolvedTitle = SniffedMediaItem.resolveTitle(itemTitle: pageTitle, livePageTitle: liveTitle, fallbackURL: url)
+        let cleanFrameURL = frameURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanOrigin = frameOrigin?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedOrigin = (cleanOrigin?.isEmpty == false && cleanOrigin != "null") ? cleanOrigin : nil
+        let cleanCT = contentType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedCT = (cleanCT?.isEmpty == false) ? cleanCT : nil
+
+        if let idx = detectedMedia.firstIndex(where: { $0.url == url }) {
+            if detectedMedia[idx].frameURL.isEmpty && !cleanFrameURL.isEmpty {
+                detectedMedia[idx].frameURL = cleanFrameURL
+            }
+            if detectedMedia[idx].frameOrigin == nil, let origin = normalizedOrigin {
+                detectedMedia[idx].frameOrigin = origin
+            }
+            if detectedMedia[idx].contentType == nil, let ct = normalizedCT {
+                detectedMedia[idx].contentType = ct
+            }
+            if SniffedMediaItem.isGenericTitle(detectedMedia[idx].title), !SniffedMediaItem.isGenericTitle(resolvedTitle) {
+                detectedMedia[idx].title = resolvedTitle
+            }
+            return
+        }
+
         detectedMedia.insert(
-            SniffedMediaItem(url: url, kind: kind, title: cleanPageTitle, pageURL: addressText),
+            SniffedMediaItem(
+                url: url,
+                kind: kind,
+                title: resolvedTitle,
+                pageURL: addressText,
+                frameURL: cleanFrameURL,
+                frameOrigin: normalizedOrigin,
+                contentType: normalizedCT
+            ),
             at: 0
         )
     }
 
+    private func currentLiveTitle(forPageURL pageURL: String) -> String? {
+        if let wv = webView,
+           let live = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !live.isEmpty,
+           wv.url?.absoluteString == pageURL || addressText == pageURL {
+            return live
+        }
+        return pageTitle.isEmpty ? nil : pageTitle
+    }
+
     public func downloadSniffed(_ item: SniffedMediaItem) {
-        var opts = DownloadRequestOptions.from(settings: Settings.load())
-        opts.referer = item.pageURL
-        opts.customTitle = item.title
-        QueueManager.shared.enqueue(url: item.url, title: item.title, optionsOverride: opts)
-        showToast("Added \"\(item.title.prefix(36))\" to Downloads")
+        Task { @MainActor in
+            await downloadSniffedAsync(item)
+        }
+    }
+
+    public func downloadSniffedAsync(_ item: SniffedMediaItem) async {
+        await exportCookiesAsync()
+        enqueueSniffed(item)
+    }
+
+    public func downloadAllSniffed() {
+        let items = detectedMedia
+        guard !items.isEmpty else { return }
+        Task { @MainActor in
+            await exportCookiesAsync()
+            for item in items {
+                enqueueSniffed(item)
+            }
+        }
+    }
+
+    private func enqueueSniffed(_ item: SniffedMediaItem) {
+        let liveTitle = currentLiveTitle(forPageURL: item.pageURL)
+        let ua = webView?.customUserAgent ?? HTTPClient.defaultBrowserUA
+        let opts = item.makeDownloadOptions(settings: Settings.load(), livePageTitle: liveTitle, userAgent: ua)
+        let title = opts.customTitle ?? item.title
+        QueueManager.shared.enqueue(url: item.url, title: title, pageURL: item.pageURL, optionsOverride: opts)
+        showToast("Added \"\(title.prefix(36))\" to Downloads")
     }
 
     public func downloadCurrentPage() {
         guard !addressText.isEmpty else { return }
-        exportCookiesNow()
-        QueueManager.shared.enqueue(url: addressText, title: pageTitle)
-        showToast("Added page to Downloads")
+        let targetURL = addressText
+        let title = currentLiveTitle(forPageURL: targetURL) ?? pageTitle
+        Task { @MainActor in
+            await exportCookiesAsync()
+            QueueManager.shared.enqueue(url: targetURL, title: title, pageURL: targetURL)
+            showToast("Added page to Downloads")
+        }
+    }
+
+    public func exportCookiesAsync() async {
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                cont.resume(returning: cookies)
+            }
+        }
+        try? CookieVault.writeNetscapeFile(cookies, to: AppPaths.cookiesFile)
     }
 
     public func exportCookiesNow() {
@@ -97,17 +258,50 @@ public final class BrowserModel: ObservableObject {
 
 private final class SnifferWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     weak var model: BrowserModel?
+    private var titleObservation: NSKeyValueObservation?
 
     init(model: BrowserModel) {
         self.model = model
+    }
+
+    deinit {
+        titleObservation?.invalidate()
+    }
+
+    func attach(to webView: WKWebView) {
+        titleObservation?.invalidate()
+        titleObservation = webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
+            let newTitle = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !newTitle.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                self?.model?.updatePageTitle(newTitle)
+            }
+        }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let model else { return }
         if message.name == "ubitMedia", let dict = message.body as? [String: Any],
            let u = dict["url"] as? String, let kind = dict["kind"] as? String {
-            Task { @MainActor in model.addDetected(url: u, kind: kind) }
-        } else if message.name == "ubitRoute", let href = message.body as? String {
+            let rawFrameURL = (dict["frameURL"] as? String) ?? message.frameInfo.request.url?.absoluteString ?? ""
+            let rawOrigin = (dict["frameOrigin"] as? String) ?? ""
+            let frameOrigin: String?
+            if !rawOrigin.isEmpty && rawOrigin != "null" {
+                frameOrigin = rawOrigin
+            } else {
+                let sec = message.frameInfo.securityOrigin
+                if !sec.protocol.isEmpty && !sec.host.isEmpty {
+                    let portSuffix = sec.port > 0 ? ":\(sec.port)" : ""
+                    frameOrigin = "\(sec.protocol)://\(sec.host)\(portSuffix)"
+                } else {
+                    frameOrigin = nil
+                }
+            }
+            let ct = (dict["contentType"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            Task { @MainActor in
+                model.addDetected(url: u, kind: kind, frameURL: rawFrameURL, frameOrigin: frameOrigin, contentType: ct)
+            }
+        } else if message.name == "ubitRoute", message.frameInfo.isMainFrame, let href = message.body as? String {
             Task { @MainActor in
                 if model.addressText != href {
                     model.addressText = href
@@ -130,7 +324,7 @@ private final class SnifferWebViewCoordinator: NSObject, WKNavigationDelegate, W
             model?.canGoBack = webView.canGoBack
             model?.canGoForward = webView.canGoForward
             if let u = webView.url?.absoluteString { model?.addressText = u }
-            if let t = webView.title, !t.isEmpty { model?.pageTitle = t }
+            if let t = webView.title, !t.isEmpty { model?.updatePageTitle(t) }
             model?.exportCookiesNow()
         }
     }
@@ -138,63 +332,106 @@ private final class SnifferWebViewCoordinator: NSObject, WKNavigationDelegate, W
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         if let http = navigationResponse.response as? HTTPURLResponse,
            let u = http.url?.absoluteString {
-            let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let rawCT = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+            let ct = rawCT.lowercased()
+            let frameURL = await MainActor.run { webView.url?.absoluteString ?? "" }
+            let frameOrigin: String? = URL(string: frameURL).flatMap { parsed in
+                guard let scheme = parsed.scheme, let host = parsed.host else { return nil }
+                let portSuffix = parsed.port.map { ":\($0)" } ?? ""
+                return "\(scheme)://\(host)\(portSuffix)"
+            }
+            let contentType = rawCT.isEmpty ? nil : rawCT
             if ct.contains("mpegurl") {
-                await MainActor.run { model?.addDetected(url: u, kind: "HLS") }
+                await MainActor.run { model?.addDetected(url: u, kind: "HLS", frameURL: frameURL, frameOrigin: frameOrigin, contentType: contentType) }
             } else if ct.contains("dash+xml") {
-                await MainActor.run { model?.addDetected(url: u, kind: "DASH") }
+                await MainActor.run { model?.addDetected(url: u, kind: "DASH", frameURL: frameURL, frameOrigin: frameOrigin, contentType: contentType) }
             } else if ct.hasPrefix("video/") {
-                await MainActor.run { model?.addDetected(url: u, kind: "MP4") }
+                await MainActor.run { model?.addDetected(url: u, kind: "MP4", frameURL: frameURL, frameOrigin: frameOrigin, contentType: contentType) }
             } else if ct.hasPrefix("audio/") {
-                await MainActor.run { model?.addDetected(url: u, kind: "AUDIO") }
+                await MainActor.run { model?.addDetected(url: u, kind: "AUDIO", frameURL: frameURL, frameOrigin: frameOrigin, contentType: contentType) }
             }
         }
         return .allow
     }
 }
 
-private struct SnifferWebViewRepresentable: NSViewRepresentable {
-    @ObservedObject var model: BrowserModel
-
-    private static let snifferJS = """
+public enum BrowserSnifferScript {
+    public static let snifferJS = """
     (() => {
       if (window.__ubitSnifferInstalled) return;
       window.__ubitSnifferInstalled = true;
-      const post = (url, kind) => {
+      const post = (url, kind, ct) => {
         try {
           if (!url || typeof url !== 'string' || url.startsWith('blob:') || url.startsWith('data:')) return;
           const abs = new URL(url, location.href).href;
-          window.webkit.messageHandlers.ubitMedia.postMessage({ url: abs, kind });
+          const frameOrigin = (location.origin && location.origin !== 'null') ? location.origin : '';
+          window.webkit.messageHandlers.ubitMedia.postMessage({
+            url: abs,
+            kind,
+            frameURL: location.href,
+            frameOrigin,
+            contentType: ct || ''
+          });
         } catch {}
       };
       const classify = (u, ct, bodyHead) => {
         const low = (u || '').toLowerCase();
         const c = (ct || '').toLowerCase();
-        if (low.includes('.m3u8') || c.includes('mpegurl') || (bodyHead && bodyHead.startsWith('#EXTM3U'))) return 'HLS';
-        if (low.includes('.mpd') || c.includes('dash+xml') || (bodyHead && bodyHead.includes('<MPD'))) return 'DASH';
+        const head = (bodyHead || '').replace(/^\\uFEFF/, '').trim();
+        const lowHead = head.toLowerCase();
+        if (low.includes('.m3u8') || c.includes('mpegurl') || head.startsWith('#EXTM3U')) return 'HLS';
+        if (low.includes('.mpd') || c.includes('dash+xml') || (!lowHead.startsWith('<!doctype html') && !lowHead.startsWith('<html') && head.includes('<MPD'))) return 'DASH';
         if (/\\.(mp4|mov)(\\?|$)/i.test(low) || c.startsWith('video/mp4')) return 'MP4';
         if (/\\.webm(\\?|$)/i.test(low) || c.startsWith('video/webm')) return 'WEBM';
         if (/\\.(m4a|mp3|opus|flac|wav)(\\?|$)/i.test(low) || c.startsWith('audio/')) return 'AUDIO';
         return null;
+      };
+      const isBinaryMediaCT = (ct) => {
+        const c = (ct || '').toLowerCase();
+        return c.startsWith('video/') || c.startsWith('audio/') || c.startsWith('image/') || c.startsWith('font/')
+          || c.includes('application/wasm') || c.includes('application/pdf') || c.includes('application/zip');
+      };
+      const readHead = async (clone) => {
+        try {
+          if (clone.body && typeof clone.body.getReader === 'function') {
+            const reader = clone.body.getReader();
+            const dec = new TextDecoder('utf-8', { fatal: false });
+            let out = '';
+            while (out.length < 256) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              if (chunk.value) out += dec.decode(chunk.value, { stream: true });
+            }
+            reader.cancel().catch(() => {});
+            return out.slice(0, 256).trim();
+          }
+          const t = await clone.text();
+          return t.slice(0, 256).trim();
+        } catch {
+          return '';
+        }
       };
 
       const origFetch = window.fetch;
       window.fetch = async function(...args) {
         const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
         const k0 = classify(reqUrl, '', '');
-        if (k0) post(reqUrl, k0);
+        if (k0) post(reqUrl, k0, '');
         const res = await origFetch.apply(this, args);
         try {
           const ct = res.headers.get('content-type') || '';
-          let k = classify(res.url || reqUrl, ct, '');
-          if (!k && (ct.includes('text/plain') || ct.includes('octet-stream') || ct === '')) {
-            const clone = res.clone();
-            clone.text().then(t => {
-              const k2 = classify(res.url || reqUrl, ct, t.slice(0, 128).trim());
-              if (k2) post(res.url || reqUrl, k2);
-            }).catch(() => {});
-          } else if (k) {
-            post(res.url || reqUrl, k);
+          const targetUrl = res.url || reqUrl;
+          const k = classify(targetUrl, ct, '');
+          if (k) {
+            post(targetUrl, k, ct);
+          } else if (res.type !== 'opaque' && res.status >= 200 && res.status < 300 && !isBinaryMediaCT(ct)) {
+            const cl = parseInt(res.headers.get('content-length') || '0', 10);
+            if (!(cl > 4 * 1024 * 1024)) {
+              readHead(res.clone()).then(head => {
+                const k2 = classify(targetUrl, ct, head);
+                if (k2) post(targetUrl, k2, ct);
+              }).catch(() => {});
+            }
           }
         } catch {}
         return res;
@@ -204,15 +441,29 @@ private struct SnifferWebViewRepresentable: NSViewRepresentable {
       XMLHttpRequest.prototype.open = function(method, url, ...rest) {
         this.__ubitUrl = url;
         const k = classify(String(url || ''), '', '');
-        if (k) post(String(url), k);
-        this.addEventListener('load', () => {
-          try {
-            const ct = this.getResponseHeader('content-type') || '';
-            const head = typeof this.responseText === 'string' ? this.responseText.slice(0, 128).trim() : '';
-            const k2 = classify(this.responseURL || String(this.__ubitUrl || ''), ct, head);
-            if (k2) post(this.responseURL || String(this.__ubitUrl), k2);
-          } catch {}
-        });
+        if (k) post(String(url), k, '');
+        if (!this.__ubitListenerAttached) {
+          this.__ubitListenerAttached = true;
+          this.addEventListener('load', () => {
+            try {
+              const ct = this.getResponseHeader('content-type') || '';
+              const targetUrl = this.responseURL || String(this.__ubitUrl || '');
+              let head = '';
+              if (this.responseType === '' || this.responseType === 'text') {
+                if (typeof this.responseText === 'string') {
+                  head = this.responseText.slice(0, 256).trim();
+                }
+              } else if (this.responseType === 'arraybuffer' && this.response instanceof ArrayBuffer) {
+                const len = Math.min(this.response.byteLength, 128);
+                if (len > 0) {
+                  head = new TextDecoder().decode(new Uint8Array(this.response, 0, len)).trim();
+                }
+              }
+              const k2 = classify(targetUrl, ct, head);
+              if (k2) post(targetUrl, k2, ct);
+            } catch {}
+          });
+        }
         return origOpen.call(this, method, url, ...rest);
       };
 
@@ -220,22 +471,30 @@ private struct SnifferWebViewRepresentable: NSViewRepresentable {
         document.querySelectorAll('video, audio, source').forEach(el => {
           const src = el.currentSrc || el.src;
           if (src && !src.startsWith('blob:')) {
-            post(src, classify(src, '', '') || (el.tagName === 'AUDIO' ? 'AUDIO' : 'MP4'));
+            post(src, classify(src, '', '') || (el.tagName === 'AUDIO' ? 'AUDIO' : 'MP4'), '');
           }
         });
       };
       setInterval(scanMediaElements, 1200);
 
-      // Follow SPA pushState/replaceState address changes (e.g. YouTube video-to-video navigation)
-      let lastHref = location.href;
-      setInterval(() => {
-        if (location.href !== lastHref) {
-          lastHref = location.href;
-          try { window.webkit.messageHandlers.ubitRoute.postMessage(lastHref); } catch {}
-        }
-      }, 400);
+      if (window === window.top) {
+        // Follow top-level SPA pushState/replaceState address changes (e.g. YouTube video-to-video navigation)
+        let lastHref = location.href;
+        setInterval(() => {
+          if (location.href !== lastHref) {
+            lastHref = location.href;
+            try { window.webkit.messageHandlers.ubitRoute.postMessage(lastHref); } catch {}
+          }
+        }, 400);
+      }
     })();
     """
+}
+
+private struct SnifferWebViewRepresentable: NSViewRepresentable {
+    @ObservedObject var model: BrowserModel
+
+    private static let snifferJS = BrowserSnifferScript.snifferJS
 
     private static let builtinAdblockJSON = """
     [
@@ -280,6 +539,7 @@ private struct SnifferWebViewRepresentable: NSViewRepresentable {
         wv.customUserAgent = HTTPClient.defaultBrowserUA
         wv.navigationDelegate = context.coordinator
         wv.allowsBackForwardNavigationGestures = true
+        context.coordinator.attach(to: wv)
         model.webView = wv
         if let u = URL(string: model.addressText) {
             wv.load(URLRequest(url: u))
@@ -358,7 +618,7 @@ public struct BrowserView: View {
                         Spacer()
                         if !model.detectedMedia.isEmpty {
                             Button("Download All") {
-                                for m in model.detectedMedia { model.downloadSniffed(m) }
+                                model.downloadAllSniffed()
                             }
                             .buttonStyle(.link)
                             .font(.system(size: 11))
@@ -436,22 +696,39 @@ public final class BrowserWindowController {
             model.navigate(to: url)
         }
         if let win = window {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            if win.frame.width < 880 || win.frame.height < 580 {
+                win.setContentSize(NSSize(width: max(win.frame.width, 1120), height: max(win.frame.height, 740)))
+            }
+            bringToFront(win)
             return
         }
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let width = min(1240, max(960, screenFrame.width * 0.82))
+        let height = min(820, max(660, screenFrame.height * 0.82))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1020, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
+        win.minSize = NSSize(width: 880, height: 580)
         win.title = "uBit Browser — Sign In & Media Sniffer"
         win.center()
         win.isReleasedWhenClosed = false
         win.contentView = NSHostingView(rootView: BrowserView(model: model))
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         self.window = win
+        bringToFront(win)
+    }
+
+    private func bringToFront(_ win: NSWindow) {
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+        }
     }
 }

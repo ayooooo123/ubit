@@ -23,6 +23,9 @@ public struct DownloadRequestOptions: Sendable {
     public var userAgent: String?
     public var extraHeaders: [String: String] = [:]
     public var playlistTitle: String?
+    public var useCookieSession: Bool = false
+    public var capturedFromBrowser: Bool = false
+    public var sourcePageURL: String?
 
     public init() {}
 
@@ -225,8 +228,15 @@ public final class DownloadEngine: @unchecked Sendable {
             proxy: options.proxy ?? (settings.proxy.isEmpty ? nil : settings.proxy),
             rateLimitBytesPerSec: rate,
             userAgent: options.userAgent,
-            extraHeaders: extra
+            extraHeaders: extra,
+            useCookieSession: options.useCookieSession
         )
+    }
+
+    public static func staleHTTPStatusCode(from error: Error) -> Int? {
+        if case HTTPError.staleLink(let code) = error { return code }
+        if case HTTPError.status(let code, _) = error, code == 403 || code == 410 { return code }
+        return nil
     }
 
     public func extract(url: String, settings: Settings, options: DownloadRequestOptions) async throws -> MediaInfo {
@@ -252,7 +262,14 @@ public final class DownloadEngine: @unchecked Sendable {
         if let pre = preExtracted, !pre.formats.isEmpty {
             info = pre
         } else {
-            info = try await ExtractorRegistry.extract(url: url, client: client)
+            do {
+                info = try await ExtractorRegistry.extract(url: url, client: client)
+            } catch {
+                if options.capturedFromBrowser, let code = Self.staleHTTPStatusCode(from: error) {
+                    throw HTTPError.expiredBrowserStream(code)
+                }
+                throw error
+            }
         }
 
         if info.isDRM && info.formats.isEmpty {
@@ -338,23 +355,37 @@ public final class DownloadEngine: @unchecked Sendable {
             for refreshAttempt in 0..<3 {
                 do {
                     return try await fetchStreamOnce(currentFmt, to: dest, priorBytes: priorBytes, isVideoRole: isVideoRole)
-                } catch HTTPError.staleLink {
-                    guard refreshAttempt < 2 else { throw HTTPError.staleLink(403) }
+                } catch {
+                    guard let staleCode = Self.staleHTTPStatusCode(from: error) else { throw error }
+                    guard refreshAttempt < 2 else {
+                        throw options.capturedFromBrowser ? HTTPError.expiredBrowserStream(staleCode) : HTTPError.staleLink(staleCode)
+                    }
                     if refreshAttempt == 1 {
                         blockedFormatIDs.insert(currentFmt.id)
                         try? FileManager.default.removeItem(at: dest.appendingPathExtension("part"))
                         try? FileManager.default.removeItem(at: dest.appendingPathExtension("part.json"))
                     }
-                    let freshInfo = try await ExtractorRegistry.extract(url: url, client: client)
+                    let freshInfo: MediaInfo
+                    do {
+                        freshInfo = try await ExtractorRegistry.extract(url: url, client: client)
+                    } catch {
+                        if options.capturedFromBrowser {
+                            throw HTTPError.expiredBrowserStream(staleCode)
+                        }
+                        throw error
+                    }
                     let remaining = freshInfo.formats.filter { !blockedFormatIDs.contains($0.id) }
                     let candidatePool = remaining.isEmpty ? freshInfo.formats : remaining
                     let freshSel = try FormatSelector.select(from: candidatePool, options: options)
                     if let updated = isVideoRole ? freshSel.video : (freshSel.audio ?? freshSel.video) {
+                        if options.capturedFromBrowser && updated.url == currentFmt.url {
+                            throw HTTPError.expiredBrowserStream(staleCode)
+                        }
                         currentFmt = updated
                         selected = freshSel
                         continue
                     }
-                    throw HTTPError.staleLink(403)
+                    throw options.capturedFromBrowser ? HTTPError.expiredBrowserStream(staleCode) : HTTPError.staleLink(staleCode)
                 }
             }
             return (0, false)

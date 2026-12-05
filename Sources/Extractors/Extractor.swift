@@ -6,11 +6,12 @@ public protocol SiteExtractor: Sendable {
     func extract(url: URL, client: HTTPClient) async throws -> MediaInfo
 }
 
-public enum ExtractorError: LocalizedError {
+public enum ExtractorError: LocalizedError, Equatable {
     case unsupported(String)
     case notFound(String)
     case drmProtected
     case loginRequired(String)
+    case interactiveBrowserRequired(site: String, reason: String)
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +19,10 @@ public enum ExtractorError: LocalizedError {
         case .notFound(let m): return m
         case .drmProtected: return "This media is protected by DRM and can't be downloaded."
         case .loginRequired(let site): return "\(site) asked to sign in. Open uBit's Browser (⌘B) and sign in to \(site), or pass --cookies."
+        case .interactiveBrowserRequired(let site, let reason):
+            let base = "\(site) requires interactive playback in uBit's Browser (macOS: run 'ubit browse <url>'). Headless extraction is not supported."
+            let detail = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            return detail.isEmpty ? base : "\(base) (\(detail))"
         }
     }
 }
@@ -210,8 +215,9 @@ public enum ExtractorRegistry {
 
         // Direct media / manifest URL shortcut (.mp4, .m4a, .webm, .mp3, .m3u8, .mpd)
         let pathExt = parsedURL.pathExtension.lowercased()
+        let directHeaders = client.defaultHeaders.isEmpty ? nil : client.defaultHeaders
         if ["m3u8"].contains(pathExt) {
-            let fmts = try await HLSEngine.extractFormats(client: client, playlistURL: parsedURL.absoluteString)
+            let fmts = try await HLSEngine.extractFormats(client: client, playlistURL: parsedURL.absoluteString, headers: directHeaders)
             return MediaInfo(
                 id: parsedURL.deletingPathExtension().lastPathComponent,
                 title: parsedURL.deletingPathExtension().lastPathComponent.isEmpty ? "HLS Stream" : parsedURL.deletingPathExtension().lastPathComponent,
@@ -222,7 +228,7 @@ public enum ExtractorRegistry {
             )
         }
         if ["mpd"].contains(pathExt) {
-            let (fmts, _, isDRM) = try await DASHEngine.extractFormats(client: client, mpdURL: parsedURL.absoluteString)
+            let (fmts, _, isDRM) = try await DASHEngine.extractFormats(client: client, mpdURL: parsedURL.absoluteString, headers: directHeaders)
             return MediaInfo(
                 id: parsedURL.deletingPathExtension().lastPathComponent,
                 title: parsedURL.deletingPathExtension().lastPathComponent.isEmpty ? "DASH Stream" : parsedURL.deletingPathExtension().lastPathComponent,
@@ -276,13 +282,108 @@ public enum ExtractorRegistry {
 }
 
 public enum GenericExtractor {
+    public enum DirectManifestKind: Equatable, Sendable {
+        case hls
+        case dash
+    }
+
+    public static func detectDirectManifestKind(contentType: String, body: String) -> DirectManifestKind? {
+        let ct = contentType.lowercased()
+        if ct.contains("mpegurl") { return .hls }
+        if ct.contains("dash+xml") { return .dash }
+        let prefix = String(body.prefix(512))
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+        if prefix.hasPrefix("#EXTM3U") { return .hls }
+        let lowPrefix = prefix.lowercased()
+        if !lowPrefix.hasPrefix("<!doctype html") && !lowPrefix.hasPrefix("<html") {
+            if prefix.hasPrefix("<MPD") || (prefix.hasPrefix("<?xml") && prefix.contains("<MPD")) {
+                return .dash
+            }
+        }
+        return nil
+    }
+
+    public static func detectInteractivePlayerIframe(in html: String, pageURL: URL) -> String? {
+        let ignoredSubstrings = [
+            "googletagmanager.com", "doubleclick.net", "googlesyndication.com",
+            "googleadservices.com", "adservice.google", "facebook.com/tr",
+            "facebook.com/plugins", "platform.twitter.com/widgets", "recaptcha",
+            "hcaptcha", "challenges.cloudflare.com", "turnstile", "analytics",
+            "scorecardresearch.com", "amazon-adsystem.com", "/pagead/", "/ads/"
+        ]
+        let iframeTags = ExtractorUtils.allMatches("(<iframe\\b[^>]*>)", in: html, options: [.caseInsensitive])
+        guard !iframeTags.isEmpty else { return nil }
+
+        let pageHost = pageURL.host?.lowercased()
+        for tag in iframeTags {
+            let lowTag = tag.lowercased()
+            if lowTag.contains("display:none") || lowTag.contains("display: none")
+                || lowTag.contains("visibility:hidden") || lowTag.contains("visibility: hidden") {
+                continue
+            }
+            let widthAttr = ExtractorUtils.firstMatch("\\bwidth\\s*=\\s*[\"']?([^\"'\\s>]+)", in: tag, options: [.caseInsensitive])
+            let heightAttr = ExtractorUtils.firstMatch("\\bheight\\s*=\\s*[\"']?([^\"'\\s>]+)", in: tag, options: [.caseInsensitive])
+            if widthAttr == "0" || heightAttr == "0" || widthAttr == "1" || heightAttr == "1" {
+                continue
+            }
+
+            let rawSrc = ExtractorUtils.firstMatch("\\b(?:src|data-src)\\s*=\\s*[\"']([^\"']+)[\"']", in: tag, options: [.caseInsensitive])?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !rawSrc.isEmpty else { continue }
+            let lowSrc = rawSrc.lowercased()
+            if lowSrc == "about:blank" || lowSrc.hasPrefix("javascript:") || lowSrc.hasPrefix("data:") {
+                continue
+            }
+            if ignoredSubstrings.contains(where: { lowSrc.contains($0) }) {
+                continue
+            }
+
+            let resolvedURL = URL(string: rawSrc, relativeTo: pageURL)?.absoluteURL
+            let iframeHost = resolvedURL?.host?.lowercased()
+            let isCrossOrigin = (iframeHost != nil && iframeHost != pageHost)
+
+            let hasFullscreen = lowTag.contains("allowfullscreen")
+            let allowAttr = ExtractorUtils.firstMatch("\\ballow\\s*=\\s*[\"']([^\"']+)[\"']", in: tag, options: [.caseInsensitive])?.lowercased() ?? ""
+            let hasMediaAllow = allowAttr.contains("autoplay")
+                || allowAttr.contains("fullscreen")
+                || allowAttr.contains("encrypted-media")
+                || allowAttr.contains("picture-in-picture")
+
+            let idClassTitle = [
+                ExtractorUtils.firstMatch("\\bid\\s*=\\s*[\"']([^\"']+)[\"']", in: tag, options: [.caseInsensitive]),
+                ExtractorUtils.firstMatch("\\bclass\\s*=\\s*[\"']([^\"']+)[\"']", in: tag, options: [.caseInsensitive]),
+                ExtractorUtils.firstMatch("\\bname\\s*=\\s*[\"']([^\"']+)[\"']", in: tag, options: [.caseInsensitive]),
+                ExtractorUtils.firstMatch("\\btitle\\s*=\\s*[\"']([^\"']+)[\"']", in: tag, options: [.caseInsensitive]),
+            ].compactMap { $0?.lowercased() }.joined(separator: " ")
+
+            let hasPlayerMeta = ["player", "video", "embed", "stream", "media"].contains { idClassTitle.contains($0) }
+            let lowPath = (resolvedURL?.path ?? lowSrc).lowercased()
+            let hasPlayerPath = ["/embed", "/player", "/video", "/stream", "/watch", "/play"].contains { lowPath.contains($0) }
+                || (iframeHost?.contains("player") == true)
+                || (iframeHost?.contains("embed") == true)
+
+            let parsedW = widthAttr.flatMap { Int($0.replacingOccurrences(of: "px", with: "")) }
+            let parsedH = heightAttr.flatMap { Int($0.replacingOccurrences(of: "px", with: "")) }
+            let isSizableCrossOrigin = isCrossOrigin && (
+                (widthAttr?.contains("%") == true && heightAttr?.contains("%") == true)
+                || ((parsedW ?? 0) >= 300 && (parsedH ?? 0) >= 180)
+            )
+
+            if hasFullscreen || hasMediaAllow || hasPlayerMeta || hasPlayerPath || isSizableCrossOrigin {
+                return "Embedded interactive player iframe detected."
+            }
+        }
+        return nil
+    }
+
     public static func extract(url: URL, client: HTTPClient) async throws -> MediaInfo {
         let (data, resp) = try await client.fetchData(url: url.absoluteString)
         let finalURL = resp.url ?? url
         let ctype = (resp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let manifestHeaders = client.defaultHeaders.isEmpty ? nil : client.defaultHeaders
 
-        // Direct binary media Content-Type without file extension
-        if ctype.hasPrefix("video/") || ctype.hasPrefix("audio/") {
+        // Direct binary media Content-Type without file extension (excluding HLS audio/mpegurl)
+        if !ctype.contains("mpegurl") && !ctype.contains("dash+xml") && (ctype.hasPrefix("video/") || ctype.hasPrefix("audio/")) {
             let isAudio = ctype.hasPrefix("audio/")
             let ext = isAudio ? "m4a" : (ctype.contains("webm") ? "webm" : "mp4")
             return MediaInfo(
@@ -295,6 +396,34 @@ public enum GenericExtractor {
         }
 
         let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+
+        // Extensionless HLS / DASH manifest detected by Content-Type or body prefix
+        if let manifestKind = detectDirectManifestKind(contentType: ctype, body: html) {
+            let baseName = finalURL.deletingPathExtension().lastPathComponent
+            switch manifestKind {
+            case .hls:
+                let fmts = try await HLSEngine.extractFormats(client: client, playlistURL: finalURL.absoluteString, headers: manifestHeaders)
+                return MediaInfo(
+                    id: baseName.isEmpty ? String(abs(finalURL.absoluteString.hashValue)) : baseName,
+                    title: baseName.isEmpty ? "HLS Stream" : baseName,
+                    site: finalURL.host ?? "HLS",
+                    webpageURL: finalURL.absoluteString,
+                    isLive: fmts.contains(where: \.isLive),
+                    formats: fmts
+                )
+            case .dash:
+                let (fmts, _, isDRM) = try await DASHEngine.extractFormats(client: client, mpdURL: finalURL.absoluteString, headers: manifestHeaders)
+                return MediaInfo(
+                    id: baseName.isEmpty ? String(abs(finalURL.absoluteString.hashValue)) : baseName,
+                    title: baseName.isEmpty ? "DASH Stream" : baseName,
+                    site: finalURL.host ?? "DASH",
+                    webpageURL: finalURL.absoluteString,
+                    isLive: fmts.contains(where: \.isLive),
+                    isDRM: isDRM,
+                    formats: fmts
+                )
+            }
+        }
         let title = ExtractorUtils.pageTitle(in: html) ?? finalURL.lastPathComponent
         let thumb = ExtractorUtils.metaContent("og:image", in: html) ?? ExtractorUtils.metaContent("twitter:image", in: html)
         let author = ExtractorUtils.metaContent("author", in: html) ?? ExtractorUtils.metaContent("og:site_name", in: html)
@@ -373,6 +502,10 @@ public enum GenericExtractor {
         }
 
         guard !formats.isEmpty else {
+            let siteName = finalURL.host?.replacingOccurrences(of: "www.", with: "") ?? finalURL.absoluteString
+            if let reason = detectInteractivePlayerIframe(in: html, pageURL: finalURL) {
+                throw ExtractorError.interactiveBrowserRequired(site: siteName, reason: reason)
+            }
             throw ExtractorError.notFound("No downloadable media found at \(finalURL.host ?? finalURL.absoluteString). Open it in uBit's Browser (⌘B) and play the video to capture its stream.")
         }
 

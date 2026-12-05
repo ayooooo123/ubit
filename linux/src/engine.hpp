@@ -241,6 +241,90 @@ struct EventCallbacks {
     std::function<void(const fs::path&, int64_t, double)> on_done;
 };
 
+inline std::vector<SubtitleTrack> choose_subtitles(const std::vector<SubtitleTrack>& available, const std::string& lang_spec) {
+    std::vector<std::string> wanted;
+    {
+        size_t pos = 0;
+        while (pos <= lang_spec.size()) {
+            size_t c = lang_spec.find(',', pos);
+            std::string tok = strutil::to_lower(strutil::trim(c == std::string::npos ? lang_spec.substr(pos) : lang_spec.substr(pos, c - pos)));
+            if (!tok.empty()) wanted.push_back(std::move(tok));
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+    }
+    bool want_all = wanted.empty();
+    for (const auto& w : wanted) if (w == "all") { want_all = true; break; }
+
+    std::vector<std::string> order;
+    std::map<std::string, SubtitleTrack> by_lang;
+    for (const auto& t : available) {
+        std::string key = strutil::to_lower(t.lang);
+        if (!want_all) {
+            bool matched = false;
+            for (const auto& w : wanted) {
+                if (key == w || (key.size() > w.size() && key.compare(0, w.size(), w) == 0 && key[w.size()] == '-')) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+        }
+        auto it = by_lang.find(key);
+        if (it != by_lang.end()) {
+            if (it->second.is_auto && !t.is_auto) {
+                it->second = t;
+            }
+        } else {
+            order.push_back(key);
+            by_lang.emplace(key, t);
+        }
+    }
+    std::vector<SubtitleTrack> out;
+    out.reserve(order.size());
+    for (const auto& k : order) out.push_back(by_lang.at(k));
+    return out;
+}
+
+inline fs::path unique_destination_path(const fs::path& candidate) {
+    if (!fs::exists(candidate)) return candidate;
+    fs::path dir = candidate.parent_path();
+    std::string stem = candidate.stem().string();
+    std::string ext = candidate.extension().string();
+    for (int n = 2; n < 1000; ++n) {
+        fs::path next = dir / (stem + " (" + std::to_string(n) + ")" + ext);
+        if (!fs::exists(next)) return next;
+    }
+    return candidate;
+}
+
+inline fs::path resolve_subs_only_stem(const fs::path& base_stem, const std::vector<std::string>& langs, bool include_info_json) {
+    std::vector<std::string> safe_langs;
+    safe_langs.reserve(langs.size());
+    for (const auto& l : langs) safe_langs.push_back(sanitize_filename(l));
+    auto collides = [&](const fs::path& stem) -> bool {
+        for (const auto& sl : safe_langs) {
+            fs::path p = stem;
+            p += "." + sl + ".vtt";
+            if (fs::exists(p)) return true;
+        }
+        if (include_info_json) {
+            fs::path jp = stem;
+            jp += ".info.json";
+            if (fs::exists(jp)) return true;
+        }
+        return false;
+    };
+    if (!collides(base_stem)) return base_stem;
+    fs::path dir = base_stem.parent_path();
+    std::string name = base_stem.filename().string();
+    for (int n = 2; n < 1000; ++n) {
+        fs::path cand = dir / (name + " (" + std::to_string(n) + ")");
+        if (!collides(cand)) return cand;
+    }
+    return base_stem;
+}
+
 inline fs::path download_single_item(
     const std::string& url,
     const MediaInfo* pre_extracted,
@@ -265,7 +349,7 @@ inline fs::path download_single_item(
     HTTPClient client = make_http_client(settings, opts, cfg_root);
 #endif
     if (cancel_flag.load()) throw InterruptedException();
-    MediaInfo info = (pre_extracted && (!pre_extracted->formats.empty() || (opts.subs_only && !pre_extracted->subtitles.empty()))) ? *pre_extracted : ExtractorRegistry::extract(url, client);
+    MediaInfo info = (pre_extracted && (!pre_extracted->formats.empty() || (opts.subs_only && !pre_extracted->subtitles.empty()))) ? *pre_extracted : ExtractorRegistry::extract(url, client, opts.subs_only);
     if (cancel_flag.load()) throw InterruptedException();
     if (info.is_drm && info.formats.empty()) throw std::runtime_error("This media is protected by DRM and can't be downloaded.");
     if (!opts.custom_title.empty()) info.title = opts.custom_title;
@@ -316,28 +400,28 @@ inline fs::path download_single_item(
     };
 
     if (opts.subs_only) {
-        std::vector<SubtitleTrack> chosen;
-        for (const auto& st : info.subtitles) {
-            if (opts.sub_langs == "all" || opts.sub_langs.find(st.lang) != std::string::npos) {
-                chosen.push_back(st);
-            }
-        }
+        std::vector<SubtitleTrack> chosen = choose_subtitles(info.subtitles, opts.sub_langs);
         if (chosen.empty()) throw std::runtime_error("No matching subtitles available for this link.");
         std::string rel_dummy = render_template(opts.filename_tpl.empty() ? settings.tpl : opts.filename_tpl, info, "subs", "vtt");
-        fs::path stem_path = (base_dir / rel_dummy).replace_extension();
-        fs::create_directories(stem_path.parent_path(), ec);
+        fs::path base_stem = (base_dir / rel_dummy).replace_extension();
+        fs::create_directories(base_stem.parent_path(), ec);
+        std::vector<std::string> chosen_langs;
+        for (const auto& st : chosen) chosen_langs.push_back(st.lang);
+        fs::path stem_path = resolve_subs_only_stem(base_stem, chosen_langs, opts.write_info_json);
 
         std::vector<std::pair<std::string, std::string>> written_subs;
         fs::path first_vtt;
         int64_t total_sz = 0;
         for (const auto& st : chosen) {
             auto sr = client.fetch(st.url);
+            if (sr.status == 429) throw std::runtime_error("Subtitle request rate-limited (HTTP 429).");
             if (sr.status != 200) continue;
             auto cues = SponsorAndSubs::parse_vtt_cues(sr.text());
             if (cues.empty()) continue;
             std::string vtt_text = SponsorAndSubs::format_vtt(cues);
-            fs::path vtt_path = stem_path;
-            vtt_path += "." + sanitize_filename(st.lang) + ".vtt";
+            fs::path vtt_cand = stem_path;
+            vtt_cand += "." + sanitize_filename(st.lang) + ".vtt";
+            fs::path vtt_path = unique_destination_path(vtt_cand);
             write_file_atomic(vtt_path, vtt_text.data(), vtt_text.size());
             if (first_vtt.empty()) first_vtt = vtt_path;
             total_sz += (int64_t)vtt_text.size();
@@ -533,9 +617,9 @@ inline fs::path download_single_item(
 
     std::vector<std::pair<std::string, std::vector<Chapter>>> dl_subs;
     if (opts.download_subs && !info.subtitles.empty()) {
-        for (const auto& st : info.subtitles) {
-            if (opts.sub_langs != "all" && opts.sub_langs.find(st.lang) == std::string::npos) continue;
+        for (const auto& st : choose_subtitles(info.subtitles, opts.sub_langs)) {
             auto sr = client.fetch(st.url);
+            if (sr.status == 429) throw std::runtime_error("Subtitle request rate-limited (HTTP 429).");
             if (sr.status == 200) {
                 auto cues = SponsorAndSubs::parse_vtt_cues(sr.text());
                 if (!cues.empty()) dl_subs.push_back({st.lang, std::move(cues)});
@@ -678,8 +762,9 @@ inline fs::path download_single_item(
         stem.replace_extension();
         for (const auto& [lg, cues] : dl_subs) {
             std::string vtt_text = SponsorAndSubs::format_vtt(cues);
-            fs::path vtt_path = stem;
-            vtt_path += "." + sanitize_filename(lg) + ".vtt";
+            fs::path vtt_cand = stem;
+            vtt_cand += "." + sanitize_filename(lg) + ".vtt";
+            fs::path vtt_path = unique_destination_path(vtt_cand);
             write_file_atomic(vtt_path, vtt_text.data(), vtt_text.size());
             written_subs.push_back({lg, vtt_path.filename().string()});
         }

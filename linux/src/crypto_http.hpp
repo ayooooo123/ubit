@@ -823,6 +823,105 @@ public:
         return HTTPResponse{-1, cur_url, {}, {}};
     }
 
+    static constexpr int64_t kMaxRetryAfterWaitMs = 60000;
+
+    /// Parses an HTTP `Retry-After` header (delta-seconds or IMF-fixdate) into milliseconds.
+    /// Returns `-1` if missing or unparseable.
+    static int64_t parse_retry_after_ms(const std::string& raw, int64_t now_epoch_sec = -1) {
+        auto trim_ws = [](const std::string& in) -> std::string {
+            size_t a = 0;
+            while (a < in.size() && std::isspace((unsigned char)in[a])) ++a;
+            size_t b = in.size();
+            while (b > a && std::isspace((unsigned char)in[b - 1])) --b;
+            return in.substr(a, b - a);
+        };
+        auto ascii_lower = [](std::string in) -> std::string {
+            for (char& ch : in) ch = (char)std::tolower((unsigned char)ch);
+            return in;
+        };
+        std::string s = trim_ws(raw);
+        if (s.empty()) return -1;
+        // 1. Delta-seconds
+        bool all_num = true;
+        int dot_cnt = 0;
+        for (unsigned char c : s) {
+            if (c == '.') { if (++dot_cnt > 1) { all_num = false; break; } }
+            else if (c < '0' || c > '9') { all_num = false; break; }
+        }
+        if (all_num && s != ".") {
+            try {
+                double secs = std::stod(s);
+                if (std::isfinite(secs) && secs >= 0.0) {
+                    if (secs > 86400.0 * 365.0) return 86400LL * 365LL * 1000LL;
+                    return (int64_t)std::llround(secs * 1000.0);
+                }
+            } catch (...) {}
+            return -1;
+        }
+        // 2. HTTP-date IMF-fixdate (e.g. "Sat, 05 Dec 2026 15:36:00 GMT") — portable across Linux/macOS/Android/WASI
+        auto parse_month = [&](const std::string& m) -> int {
+            static const char* months[12] = {"jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"};
+            std::string lm = ascii_lower(m);
+            for (int i = 0; i < 12; ++i) if (lm == months[i]) return i + 1;
+            return 0;
+        };
+        auto days_from_civil = [](int64_t y, unsigned m, unsigned d) -> int64_t {
+            y -= (m <= 2);
+            int64_t era = (y >= 0 ? y : y - 399) / 400;
+            unsigned yoe = (unsigned)(y - era * 400);
+            unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+            unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            return era * 146097 + (int64_t)doe - 719468;
+        };
+        auto comma = s.find(',');
+        if (comma != std::string::npos) {
+            std::istringstream iss(s.substr(comma + 1));
+            int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
+            std::string mon_s, hms, tz;
+            if (iss >> day >> mon_s >> year >> hms >> tz) {
+                int mon = parse_month(mon_s);
+                char c1 = 0, c2 = 0;
+                std::istringstream tss(hms);
+                if (mon >= 1 && day >= 1 && day <= 31 && year >= 1970 &&
+                    (tss >> hh >> c1 >> mm >> c2 >> ss) && c1 == ':' && c2 == ':' &&
+                    hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 60 &&
+                    ascii_lower(tz) == "gmt") {
+                    int64_t target = days_from_civil(year, (unsigned)mon, (unsigned)day) * 86400LL
+                        + hh * 3600LL + mm * 60LL + ss;
+                    int64_t now = (now_epoch_sec >= 0) ? now_epoch_sec
+                        : std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                    int64_t diff = target - now;
+                    return diff > 0 ? diff * 1000 : 0;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// Computes retry delay in ms for `status`, honouring `Retry-After` on 429/503.
+    /// Returns `-1` when no retry should be attempted (non-retryable or Retry-After exceeds `max_wait_ms`).
+    static int64_t compute_retry_delay_ms(
+        int status,
+        const std::string& retry_after_header,
+        int attempt,
+        int64_t max_wait_ms = kMaxRetryAfterWaitMs,
+        int64_t now_epoch_sec = -1
+    ) {
+        if (status == 403 || status == 404 || status == 410) return -1;
+        if (status >= 200 && status < 300) return -1;
+        bool retryable = (status <= 0 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504);
+        if (!retryable) return -1;
+        if (status == 429 || status == 503) {
+            int64_t ra_ms = parse_retry_after_ms(retry_after_header, now_epoch_sec);
+            if (ra_ms >= 0) {
+                if (ra_ms > max_wait_ms) return -1;
+                return ra_ms;
+            }
+        }
+        int shift = std::max(0, std::min(attempt, 6));
+        return 350LL * (1LL << shift);
+    }
+
     HTTPResponse fetch(
         const std::string& url,
         const std::string& method = "GET",
@@ -836,7 +935,11 @@ public:
             last = stream_request(url, method, headers, body, include_cookies, nullptr);
             if (last.status >= 200 && last.status < 300) return last;
             if (last.status == 403 || last.status == 404 || last.status == 410) return last;
-            if (i + 1 < retries) std::this_thread::sleep_for(std::chrono::milliseconds(350 * (1 << i)));
+            if (i + 1 < retries) {
+                int64_t delay_ms = compute_retry_delay_ms(last.status, last.header("retry-after"), i);
+                if (delay_ms < 0) return last;
+                if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
         }
         return last;
     }

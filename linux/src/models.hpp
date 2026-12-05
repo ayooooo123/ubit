@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <cerrno>
 #include <cstdio>
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/syscall.h>
 #endif
 
@@ -563,12 +563,23 @@ inline void write_file_atomic(const fs::path& p, const void* data, size_t len) {
     }
 }
 
+inline constexpr const char* atomic_noreplace_backend() {
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_renameat2)
+    return "linux_renameat2_noreplace";
+#elif defined(__APPLE__)
+    return "apple_renamex_excl";
+#else
+    return "posix_link";
+#endif
+}
+
 struct AtomicPublishOps {
     std::function<void(int, const fs::path&)> after_open_fn;
     std::function<int(int)> fsync_fn;
     std::function<int(int)> close_fn;
     std::function<int(const char*, const char*)> rename_excl_fn;
     std::function<int(const char*, const char*)> link_fn;
+    std::function<int(const char*, const char*)> rename_fn;
     std::function<int(const char*)> unlink_fn;
 };
 
@@ -590,7 +601,7 @@ inline void write_file_atomic_noreplace(
     };
     auto do_rename_excl = [&](const char* src, const char* dst) -> int {
         if (ops && ops->rename_excl_fn) return ops->rename_excl_fn(src, dst);
-#if defined(__linux__) && defined(SYS_renameat2)
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_renameat2)
 #ifndef RENAME_NOREPLACE
         constexpr unsigned int kRenameNoReplace = 1u << 0;
 #else
@@ -609,8 +620,18 @@ inline void write_file_atomic_noreplace(
     auto do_link = [&](const char* src, const char* dst) -> int {
         return (ops && ops->link_fn) ? ops->link_fn(src, dst) : ::link(src, dst);
     };
+    auto do_rename = [&](const char* src, const char* dst) -> int {
+        return (ops && ops->rename_fn) ? ops->rename_fn(src, dst) : ::rename(src, dst);
+    };
     auto do_unlink = [&](const char* path) -> int {
         return (ops && ops->unlink_fn) ? ops->unlink_fn(path) : ::unlink(path);
+    };
+    auto is_capability_error = [](int err) -> bool {
+        if (err == EINVAL || err == EOPNOTSUPP || err == ENOSYS || err == EPERM || err == EXDEV) return true;
+#ifdef ENOTSUP
+        if (err == ENOTSUP) return true;
+#endif
+        return false;
     };
 
     auto write_all_fd = [&](int fd) -> bool {
@@ -698,11 +719,7 @@ inline void write_file_atomic_noreplace(
     if (rerr == EEXIST) {
         throw std::runtime_error("Destination already exists: " + p.string());
     }
-    if (rerr != ENOSYS && rerr != EINVAL && rerr != EOPNOTSUPP && rerr != EPERM
-#ifdef ENOTSUP
-        && rerr != ENOTSUP
-#endif
-    ) {
+    if (!is_capability_error(rerr)) {
         throw std::runtime_error("Cannot atomically publish " + p.string() + ": " + std::strerror(rerr));
     }
 
@@ -720,7 +737,24 @@ inline void write_file_atomic_noreplace(
     if (lerr == EEXIST) {
         throw std::runtime_error("Destination already exists: " + p.string());
     }
-    throw std::runtime_error("Cannot atomically publish " + p.string() + ": " + std::strerror(lerr));
+    if (!is_capability_error(lerr)) {
+        throw std::runtime_error("Cannot atomically publish " + p.string() + ": " + std::strerror(lerr));
+    }
+
+    // Fallback for file systems that lack both no-replace rename and hard links (e.g. WASI without
+    // path_link, FUSE mounts, Android/Termux shared storage). Re-check that the destination is
+    // absent just before rename(2): publishing the fsynced staged file is atomic (cannot leave a
+    // truncated file), trading only kernel-enforced first-writer-wins on those file systems.
+    std::error_code st_ec;
+    if (fs::exists(fs::symlink_status(p, st_ec))) {
+        throw std::runtime_error("Destination already exists: " + p.string());
+    }
+    if (do_rename(tmp.c_str(), p.c_str()) == 0) {
+        guard.unlink_on_exit = false;
+        return;
+    }
+    int perr = errno;
+    throw std::runtime_error("Cannot publish " + p.string() + ": " + std::strerror(perr));
 }
 
 // MARK: - Settings

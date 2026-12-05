@@ -54,6 +54,13 @@ Inspect available qualities, codecs, byte sizes, durations, chapters, playlist i
 ubit info --json "$URL"
 ```
 
+Optional request-shaping flags apply to both `info` and `formats`:
+
+```sh
+ubit info --json --referer "$EMBED_FRAME_URL" --header "Origin: https://embed.example.net" "$MANIFEST_URL"
+ubit formats --user-agent "$UA" "$URL"
+```
+
 Top-level JSON fields returned by `ubit info --json`:
 
 | Field | Type | Description |

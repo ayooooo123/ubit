@@ -25,6 +25,8 @@ Run `ubit --llms` at any time to print the installed binary's exact CLI and NDJS
 ubit info --json "<url>"
 ```
 
+For embed/tokenized streams, add `--referer`, `--user-agent`, or `--header "Origin: ..."` (same semantics as `ubit get`).
+
 - Check `isDRM` (`true` means Widevine/FairPlay encrypted — report immediately rather than retrying).
 - Check `entries` (non-empty for playlists, channels, sets, or `ytsearch:<query>` searches).
 - For Substack, a publication URL lists its free video and audio posts as `entries`, and uBit refuses subscriber-only posts. uBit waits about 1 s between Substack requests, so a large publication takes a while to list.

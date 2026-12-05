@@ -1,10 +1,11 @@
 import Foundation
 
-public enum HTTPError: LocalizedError {
+public enum HTTPError: LocalizedError, Equatable {
     case badURL(String)
     case status(Int, String)
     case rateLimited(String, TimeInterval?)
     case staleLink(Int)
+    case expiredBrowserStream(Int)
     case rangeUnsupported
     case canceled
 
@@ -21,6 +22,8 @@ public enum HTTPError: LocalizedError {
             }
             return "HTTP 429 (rate limited) from \(host)"
         case .staleLink(let code): return "Stream link expired (HTTP \(code))"
+        case .expiredBrowserStream(let code):
+            return "Stream link expired (HTTP \(code)) and cannot be refreshed headlessly. Replay the video in uBit Browser (⌘B) to capture a fresh link."
         case .rangeUnsupported: return "Server stopped serving byte ranges"
         case .canceled: return "Canceled"
         }
@@ -203,18 +206,21 @@ public final class HTTPClient: @unchecked Sendable {
     public let limiter: RateLimiter
     public let defaultHeaders: [String: String]
     public let userAgent: String
+    public let useCookieSession: Bool
 
     public init(
         cookies: CookieVault = CookieVault(),
         proxy: String? = nil,
         rateLimitBytesPerSec: Int64? = nil,
         userAgent: String? = nil,
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        useCookieSession: Bool = false
     ) {
         self.cookies = cookies
         self.limiter = RateLimiter(bytesPerSec: rateLimitBytesPerSec)
         self.userAgent = (userAgent?.isEmpty == false) ? userAgent! : Self.defaultBrowserUA
         self.defaultHeaders = extraHeaders
+        self.useCookieSession = useCookieSession
 
         var proxyDict: [AnyHashable: Any]?
         if let p = proxy, !p.isEmpty, let purl = URL(string: p), let host = purl.host {
@@ -269,19 +275,23 @@ public final class HTTPClient: @unchecked Sendable {
         return requiresCookieSession(url: u)
     }
 
+    public func shouldUseCookieSession(for url: String, override: Bool = false) -> Bool {
+        override || useCookieSession || Self.requiresCookieSession(url: url)
+    }
+
     private func mergedCookieHeader(for url: URL) -> String? {
         guard let vaultHeader = cookies.cookieHeader(for: url) else { return nil }
         var seen = Set<String>()
         var pairs: [String] = []
+        if let stored = cookieSession.configuration.httpCookieStorage?.cookies(for: url) {
+            for c in stored where seen.insert(c.name).inserted {
+                pairs.append("\(c.name)=\(c.value)")
+            }
+        }
         for rawPair in vaultHeader.components(separatedBy: "; ") where !rawPair.isEmpty {
             let name = rawPair.split(separator: "=", maxSplits: 1).first.map(String.init) ?? rawPair
             if seen.insert(name).inserted {
                 pairs.append(rawPair)
-            }
-        }
-        if let stored = cookieSession.configuration.httpCookieStorage?.cookies(for: url) {
-            for c in stored where seen.insert(c.name).inserted {
-                pairs.append("\(c.name)=\(c.value)")
             }
         }
         return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
@@ -307,7 +317,7 @@ public final class HTTPClient: @unchecked Sendable {
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         }
         if includeCookies, req.value(forHTTPHeaderField: "Cookie") == nil {
-            if useCookieSession {
+            if useCookieSession || self.useCookieSession {
                 if let merged = mergedCookieHeader(for: u) {
                     req.setValue(merged, forHTTPHeaderField: "Cookie")
                 }
@@ -370,7 +380,7 @@ public final class HTTPClient: @unchecked Sendable {
         retries: Int = 3,
         useCookieSession: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
-        let withCookies = useCookieSession || Self.requiresCookieSession(url: url)
+        let withCookies = shouldUseCookieSession(for: url, override: useCookieSession)
         let activeSession = withCookies ? cookieSession : session
         var lastErr: Error?
         for attempt in 0..<max(1, retries) {
@@ -491,8 +501,10 @@ public final class HTTPClient: @unchecked Sendable {
     private func probeRemote(url: String, headers: [String: String]?) async throws -> (totalSize: Int64?, acceptsRanges: Bool, etag: String?) {
         var hdrs = headers ?? [:]
         hdrs["Range"] = "bytes=0-0"
-        let req = try makeRequest(url: url, headers: hdrs)
-        let (_, resp) = try await session.bytes(for: req)
+        let withCookies = shouldUseCookieSession(for: url)
+        let activeSession = withCookies ? cookieSession : session
+        let req = try makeRequest(url: url, headers: hdrs, useCookieSession: withCookies)
+        let (_, resp) = try await activeSession.bytes(for: req)
         guard let http = resp as? HTTPURLResponse else { return (nil, false, nil) }
         if http.statusCode == 403 || http.statusCode == 410 {
             throw HTTPError.staleLink(http.statusCode)
@@ -635,8 +647,10 @@ public final class HTTPClient: @unchecked Sendable {
                 let reqEnd = (maxWindowBytes == Int64.max) ? origEnd : min(origEnd, curStart + maxWindowBytes - 1)
                 var hdrs = headers ?? [:]
                 hdrs["Range"] = "bytes=\(curStart)-\(reqEnd)"
-                let req = try makeRequest(url: url, headers: hdrs)
-                let (bytes, resp) = try await session.bytes(for: req)
+                let withCookies = shouldUseCookieSession(for: url)
+                let activeSession = withCookies ? cookieSession : session
+                let req = try makeRequest(url: url, headers: hdrs, useCookieSession: withCookies)
+                let (bytes, resp) = try await activeSession.bytes(for: req)
                 guard let http = resp as? HTTPURLResponse else {
                     throw HTTPError.badURL(url)
                 }
@@ -745,8 +759,10 @@ public final class HTTPClient: @unchecked Sendable {
         if existingOffset > 0 {
             hdrs["Range"] = "bytes=\(existingOffset)-"
         }
-        let req = try makeRequest(url: url, headers: hdrs)
-        let (bytes, resp) = try await session.bytes(for: req)
+        let withCookies = shouldUseCookieSession(for: url)
+        let activeSession = withCookies ? cookieSession : session
+        let req = try makeRequest(url: url, headers: hdrs, useCookieSession: withCookies)
+        let (bytes, resp) = try await activeSession.bytes(for: req)
         guard let http = resp as? HTTPURLResponse else { throw HTTPError.badURL(url) }
         if http.statusCode == 403 || http.statusCode == 410 {
             throw HTTPError.staleLink(http.statusCode)

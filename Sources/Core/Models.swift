@@ -496,6 +496,7 @@ public struct LibraryItem: Codable, Sendable, Identifiable {
     public var finishedAt: Date?
     public var formatID: String?
     public var section: SectionRange?
+    public var pageURL: String?
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -521,7 +522,8 @@ public struct LibraryItem: Codable, Sendable, Identifiable {
         createdAt: Date = Date(),
         finishedAt: Date? = nil,
         formatID: String? = nil,
-        section: SectionRange? = nil
+        section: SectionRange? = nil,
+        pageURL: String? = nil
     ) {
         self.id = id
         self.url = url
@@ -547,6 +549,7 @@ public struct LibraryItem: Codable, Sendable, Identifiable {
         self.finishedAt = finishedAt
         self.formatID = formatID
         self.section = section
+        self.pageURL = pageURL
     }
 }
 

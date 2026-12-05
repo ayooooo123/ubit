@@ -13,14 +13,15 @@
 
 using namespace ubit;
 
-struct Loopback429Server {
+struct LoopbackStaticServer {
     int listen_fd = -1;
     int port = 0;
     std::atomic<int> hits{0};
     std::atomic<bool> stop{false};
+    std::string raw_response;
     std::thread worker;
 
-    Loopback429Server() {
+    explicit LoopbackStaticServer(std::string resp) : raw_response(std::move(resp)) {
         listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
         assert(listen_fd >= 0);
         int one = 1;
@@ -45,18 +46,13 @@ struct Loopback429Server {
                     break;
                 }
                 ++hits;
-                const char* resp =
-                    "HTTP/1.1 429 Too Many Requests\r\n"
-                    "Retry-After: 120\r\n"
-                    "Content-Length: 0\r\n"
-                    "Connection: close\r\n\r\n";
-                (void)::send(cfd, resp, std::strlen(resp), 0);
+                (void)::send(cfd, raw_response.data(), raw_response.size(), 0);
                 ::close(cfd);
             }
         });
     }
 
-    ~Loopback429Server() {
+    ~LoopbackStaticServer() {
         stop.store(true);
         if (port > 0) {
             int wake_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -79,6 +75,16 @@ struct Loopback429Server {
     std::string url(const std::string& path) const {
         return "http://127.0.0.1:" + std::to_string(port) + path;
     }
+};
+
+struct Loopback429Server : LoopbackStaticServer {
+    Loopback429Server()
+        : LoopbackStaticServer(
+              "HTTP/1.1 429 Too Many Requests\r\n"
+              "Retry-After: 120\r\n"
+              "Content-Length: 0\r\n"
+              "Connection: close\r\n\r\n"
+          ) {}
 };
 
 static Json make_caption(const std::string& lang, const std::string& url, bool is_auto = false) {
@@ -136,6 +142,7 @@ static Json make_player_resp(
 }
 
 int main() {
+    int passed_cases = 0;
     // 1. Caption-only `--subs-only` flow makes ZERO media byte / HLS requests and upgrades mixed xpe per-language
     {
         std::vector<std::string> player_calls;
@@ -181,6 +188,7 @@ int main() {
             if (s.lang == "de" && s.url.find("lang=de") != std::string::npos) saw_de = true;
         }
         assert(saw_en_xpo && saw_fr && saw_de);
+        ++passed_cases;
     }
 
     // 1b. subs_only with valid non-xpe watch captions makes ZERO player calls
@@ -199,6 +207,7 @@ int main() {
         );
         assert(player_calls == 0);
         assert(info.subtitles.size() == 1);
+        ++passed_cases;
     }
 
     // 2. Normal mode preserves earlier valid captions and never calls IOS twice
@@ -239,6 +248,7 @@ int main() {
             if (s.lang == "en") has_en = true;
         }
         assert(has_es && has_en);
+        ++passed_cases;
     }
 
     // 3. Retry-After parsing and terminal 429 stopping profile switch immediately
@@ -370,6 +380,7 @@ int main() {
             assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "VISIONOS");
             assert(srv.hits.load() == 1);
         }
+        ++passed_cases;
     }
 
     // 4. Linux CLI entry (`run_get`) passes `opts.subs_only` on first extractor call + final subtitle selection
@@ -453,6 +464,7 @@ int main() {
         assert(rc2 == 0);
         assert(!normal_subs_only);
         fs::remove_all(cli_tmp, ec);
+        ++passed_cases;
     }
 
     // 5. Subtitle usability + human-over-auto selection, collision-safe normal/subs-only paths & existing sidecar protection
@@ -566,30 +578,503 @@ int main() {
                 assert(entry.path().filename().string() == "shared.info.json");
             }
             assert(file_count == 1);
+            ++passed_cases;
         }
 
-        // Unwritable directory must throw on write_file_atomic_noreplace and write_file_atomic
-        fs::path ro_dir = tmp / "readonly";
-        fs::create_directories(ro_dir, ec);
-        ::chmod(ro_dir.c_str(), 0500);
-        bool write_threw = false;
-        try {
-            write_file_atomic_noreplace(ro_dir / "sample.info.json", "{}", 2);
-        } catch (const std::exception&) {
-            write_threw = true;
+        // Fault-injection tests: (a) capability-error rename(2) fallback & non-capability failure,
+        // (b) stage fsync/close EIO, (c) post-open exception guard, (d) unlink-after-link failure,
+        // (e) native exclusive-rename backend verification
+        {
+            const std::string payload = "{\"id\":\"fault\"}";
+
+            // (a1) On capability errors (EINVAL, EOPNOTSUPP, ENOSYS, EPERM, EXDEV) from both
+            // exclusive rename and link(), fall back to plain rename(2) of the fsynced staged file
+            // when the destination is absent.
+            for (int link_err : {EINVAL, EOPNOTSUPP, ENOSYS, EPERM, EXDEV}) {
+                fs::path fdir = tmp / ("fault_cap_" + std::to_string(link_err));
+                fs::create_directories(fdir, ec);
+                fs::path target = fdir / "sidecar.info.json";
+
+                bool rename_called = false;
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [link_err](const char*, const char*) { errno = link_err; return -1; };
+                ops.link_fn = [link_err](const char*, const char*) { errno = link_err; return -1; };
+                ops.rename_fn = [&](const char* src, const char* dst) {
+                    rename_called = true;
+                    return ::rename(src, dst);
+                };
+
+                write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                assert(rename_called);
+                assert(read_file_text(target) == payload);
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(fdir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+
+                // Re-check before plain rename(2) must catch an existing target without calling rename(2).
+                bool rename_called_again = false;
+                ops.rename_fn = [&](const char* src, const char* dst) {
+                    rename_called_again = true;
+                    return ::rename(src, dst);
+                };
+                bool exist_threw = false;
+                const std::string other = "{\"id\":\"other\"}";
+                try {
+                    write_file_atomic_noreplace(target, other.data(), other.size(), {}, &ops);
+                } catch (const std::exception& ex) {
+                    exist_threw = std::string(ex.what()).find("already exists") != std::string::npos;
+                }
+                assert(exist_threw);
+                assert(!rename_called_again);
+                assert(read_file_text(target) == payload);
+                remaining = 0;
+                for (const auto& _ : fs::directory_iterator(fdir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+            }
+            ++passed_cases;
+
+            // (a1-lstat-eperm) If destination lookup returns EPERM (not confirmed ENOENT) with an
+            // existing target, refuse to call plain rename(2), keep target unchanged, and remove stage.
+            {
+                fs::path ldir = tmp / "fault_lstat_eperm";
+                fs::create_directories(ldir, ec);
+                fs::path target = ldir / "sidecar.info.json";
+                write_file_atomic(target, payload.data(), payload.size());
+
+                bool rename_called = false;
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = EPERM; return -1; };
+                ops.link_fn = [](const char*, const char*) { errno = EPERM; return -1; };
+                ops.lstat_fn = [](const char*, struct stat*) { errno = EPERM; return -1; };
+                ops.rename_fn = [&](const char* src, const char* dst) {
+                    rename_called = true;
+                    return ::rename(src, dst);
+                };
+
+                bool threw = false;
+                const std::string overwrite = "{\"id\":\"should_not_overwrite\"}";
+                try {
+                    write_file_atomic_noreplace(target, overwrite.data(), overwrite.size(), {}, &ops);
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!rename_called);
+                assert(read_file_text(target) == payload);
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ldir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+                ++passed_cases;
+            }
+
+            // (a1-e2e) End-to-end download_single_item with EPERM from BOTH renameat2 and link()
+            // (Termux shared storage / FAT-like overlay): sidecars are written in full and download succeeds.
+            {
+                const std::string vtt_body =
+                    "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello from fallback test\n";
+                LoopbackStaticServer vtt_srv(
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/vtt\r\n"
+                    "Content-Length: " + std::to_string(vtt_body.size()) + "\r\n"
+                    "Connection: close\r\n\r\n" + vtt_body
+                );
+
+                fs::path e2e_dir = tmp / "fault_eperm_download_e2e";
+                fs::path e2e_cfg = tmp / "fault_eperm_download_cfg";
+                fs::create_directories(e2e_dir, ec);
+                fs::create_directories(e2e_cfg, ec);
+
+                MediaInfo pre;
+                pre.id = "e2e1";
+                pre.title = "Fallback Clip";
+                pre.site = "YouTube";
+                pre.webpage_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+                pre.subtitles.push_back({"en", "English", vtt_srv.url("/cap.vtt"), "vtt", false});
+
+                Settings s;
+                s.folder = e2e_dir.string();
+                s.site_folders = false;
+                s.playlist_folders = false;
+
+                DownloadOpts opts = DownloadOpts::from_settings(s);
+                opts.output_dir = e2e_dir.string();
+                opts.subs_only = true;
+                opts.download_subs = true;
+                opts.external_subs = true;
+                opts.write_info_json = true;
+                opts.sub_langs = "en";
+                opts.filename_tpl = "{title}";
+                opts.cookie_source = "none";
+
+                int rename_excl_hits = 0;
+                int link_hits = 0;
+                int rename_hits = 0;
+                AtomicPublishOps eperm_ops;
+                eperm_ops.rename_excl_fn = [&](const char*, const char*) {
+                    ++rename_excl_hits;
+                    errno = EPERM;
+                    return -1;
+                };
+                eperm_ops.link_fn = [&](const char*, const char*) {
+                    ++link_hits;
+                    errno = EPERM;
+                    return -1;
+                };
+                eperm_ops.rename_fn = [&](const char* src, const char* dst) {
+                    ++rename_hits;
+                    return ::rename(src, dst);
+                };
+
+                bool done_called = false;
+                fs::path done_path;
+                EventCallbacks cb;
+                cb.on_done = [&](const fs::path& p, int64_t, double) {
+                    done_called = true;
+                    done_path = p;
+                };
+                std::atomic<bool> cancel_flag{false};
+
+                fs::path saved = download_single_item(
+                    pre.webpage_url,
+                    &pre,
+                    s,
+                    opts,
+                    cb,
+                    cancel_flag,
+                    e2e_cfg,
+                    &eperm_ops
+                );
+                assert(done_called);
+                assert(saved == done_path);
+                assert(rename_excl_hits == 2);
+                assert(link_hits == 2);
+                assert(rename_hits == 2);
+
+                fs::path vtt_out = e2e_dir / "Fallback Clip.en.vtt";
+                fs::path info_out = e2e_dir / "Fallback Clip.info.json";
+                assert(fs::exists(vtt_out));
+                assert(fs::exists(info_out));
+                assert(read_file_text(vtt_out).find("Hello from fallback test") != std::string::npos);
+                std::string info_text = read_file_text(info_out);
+                assert(info_text.find("\"id\": \"e2e1\"") != std::string::npos);
+                assert(info_text.find("Fallback Clip.en.vtt") != std::string::npos);
+                int out_count = 0;
+                for (const auto& _ : fs::directory_iterator(e2e_dir)) { (void)_; ++out_count; }
+                assert(out_count == 2);
+                ++passed_cases;
+            }
+
+            // (a1b) Non-capability link() errors (e.g. EACCES, ENOSPC) must NOT fall back to plain rename(2),
+            // must leave no final file, and must clean up the staging file.
+            for (int hard_err : {EACCES, ENOSPC}) {
+                fs::path hdir = tmp / ("fault_noncap_" + std::to_string(hard_err));
+                fs::create_directories(hdir, ec);
+                fs::path target = hdir / "sidecar.info.json";
+
+                bool rename_called = false;
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = ENOSYS; return -1; };
+                ops.link_fn = [hard_err](const char*, const char*) { errno = hard_err; return -1; };
+                ops.rename_fn = [&](const char*, const char*) { rename_called = true; return 0; };
+
+                bool threw = false;
+                try {
+                    write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!rename_called);
+                assert(!fs::exists(target));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(hdir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+            }
+            ++passed_cases;
+
+            // (a1c) If plain rename(2) itself fails on the capability fallback, clean up the stage and leave no final file.
+            {
+                fs::path rdir = tmp / "fault_plain_rename_eio";
+                fs::create_directories(rdir, ec);
+                fs::path target = rdir / "sidecar.info.json";
+
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = ENOSYS; return -1; };
+                ops.link_fn = [](const char*, const char*) { errno = EPERM; return -1; };
+                ops.rename_fn = [](const char*, const char*) { errno = EIO; return -1; };
+
+                bool threw = false;
+                try {
+                    write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!fs::exists(target));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(rdir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+                ++passed_cases;
+            }
+
+            // (a2) When exclusive rename is unsupported (ENOSYS) and link() succeeds, publish works cleanly
+            // and still refuses EEXIST without replacing.
+            {
+                fs::path ldir = tmp / "fault_link_ok";
+                fs::create_directories(ldir, ec);
+                fs::path target = ldir / "sidecar.info.json";
+
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = ENOSYS; return -1; };
+
+                write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                assert(read_file_text(target) == payload);
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ldir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+
+                bool eexist_threw = false;
+                const std::string other = "{\"id\":\"other\"}";
+                try {
+                    write_file_atomic_noreplace(target, other.data(), other.size(), {}, &ops);
+                } catch (const std::exception&) {
+                    eexist_threw = true;
+                }
+                assert(eexist_threw);
+                assert(read_file_text(target) == payload);
+                remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ldir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+                ++passed_cases;
+            }
+
+            // (b1) Stage fsync() EIO must fail before publish, leave no final file, and clean up stage.
+            {
+                fs::path sdir = tmp / "fault_fsync_eio";
+                fs::create_directories(sdir, ec);
+                fs::path target = sdir / "sidecar.info.json";
+
+                bool publish_reached = false;
+                AtomicPublishOps ops;
+                ops.fsync_fn = [](int) { errno = EIO; return -1; };
+                ops.rename_excl_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+                ops.link_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+
+                bool threw = false;
+                try {
+                    write_file_atomic_noreplace(
+                        target,
+                        payload.data(),
+                        payload.size(),
+                        [&]() { publish_reached = true; },
+                        &ops
+                    );
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!publish_reached);
+                assert(!fs::exists(target));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(sdir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+                ++passed_cases;
+            }
+
+            // (b2) Stage close() EIO must fail before publish, leave no final file, and clean up stage.
+            {
+                fs::path cdir = tmp / "fault_close_eio";
+                fs::create_directories(cdir, ec);
+                fs::path target = cdir / "sidecar.info.json";
+
+                bool publish_reached = false;
+                AtomicPublishOps ops;
+                ops.close_fn = [](int fd) {
+                    (void)::close(fd);
+                    errno = EIO;
+                    return -1;
+                };
+                ops.rename_excl_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+                ops.link_fn = [&](const char*, const char*) { publish_reached = true; return 0; };
+
+                bool threw = false;
+                try {
+                    write_file_atomic_noreplace(
+                        target,
+                        payload.data(),
+                        payload.size(),
+                        [&]() { publish_reached = true; },
+                        &ops
+                    );
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!publish_reached);
+                assert(!fs::exists(target));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(cdir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+                ++passed_cases;
+            }
+
+            // (c) Exception right after open() (e.g. bad_alloc) must close the fd AND unlink the staging file.
+            {
+                fs::path odir = tmp / "fault_after_open";
+                fs::create_directories(odir, ec);
+                fs::path target = odir / "sidecar.info.json";
+
+                int opened_fd = -1;
+                int closed_fd = -1;
+                fs::path stage_path;
+                AtomicPublishOps ops;
+                ops.after_open_fn = [&](int fd, const fs::path& sp) {
+                    opened_fd = fd;
+                    stage_path = sp;
+                    assert(fd >= 0);
+                    assert(fs::exists(sp));
+                    throw std::bad_alloc();
+                };
+                ops.close_fn = [&](int fd) {
+                    closed_fd = fd;
+                    return ::close(fd);
+                };
+
+                bool caught_bad_alloc = false;
+                try {
+                    write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                } catch (const std::bad_alloc&) {
+                    caught_bad_alloc = true;
+                }
+                assert(caught_bad_alloc);
+                assert(opened_fd >= 0);
+                assert(closed_fd == opened_fd);
+                assert(::fcntl(opened_fd, F_GETFD) == -1 && errno == EBADF);
+                assert(!fs::exists(target));
+                assert(!fs::exists(stage_path));
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(odir)) { (void)_; ++remaining; }
+                assert(remaining == 0);
+                ++passed_cases;
+            }
+
+            // (d) Unlink failure after hard-link publish must report the cleanup error while keeping the final file.
+            {
+                fs::path udir = tmp / "fault_unlink_after_link";
+                fs::create_directories(udir, ec);
+                fs::path target = udir / "sidecar.info.json";
+
+                std::string failed_stage;
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = ENOSYS; return -1; };
+                ops.unlink_fn = [&](const char* sp) {
+                    failed_stage = sp;
+                    errno = EACCES;
+                    return -1;
+                };
+
+                bool threw = false;
+                std::string err_msg;
+                try {
+                    write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                } catch (const std::exception& ex) {
+                    threw = true;
+                    err_msg = ex.what();
+                }
+                assert(threw);
+                assert(err_msg.find("staging") != std::string::npos);
+                assert(!failed_stage.empty());
+                assert(fs::exists(target));
+                assert(read_file_text(target) == payload);
+                assert(fs::exists(failed_stage));
+                (void)::unlink(failed_stage.c_str());
+                ++passed_cases;
+            }
+
+            // (e) Assert the real platform exclusive-rename branch is used without falling back to link()
+            // (and that __ANDROID__ uses the posix_link backend instead of raw SYS_renameat2).
+            {
+                const std::string backend = atomic_noreplace_backend();
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_renameat2)
+                assert(backend == "linux_renameat2_noreplace");
+#elif defined(__APPLE__)
+                assert(backend == "apple_renamex_excl");
+#else
+                assert(backend == "posix_link");
+#endif
+#if (defined(__linux__) && !defined(__ANDROID__) && defined(SYS_renameat2)) || defined(__APPLE__)
+                fs::path ndir = tmp / "native_excl_rename";
+                fs::create_directories(ndir, ec);
+                fs::path target = ndir / "sidecar.info.json";
+
+                bool link_called = false;
+                AtomicPublishOps ops;
+                ops.link_fn = [&](const char*, const char*) {
+                    link_called = true;
+                    errno = EACCES;
+                    return -1;
+                };
+
+                write_file_atomic_noreplace(target, payload.data(), payload.size(), {}, &ops);
+                assert(!link_called);
+                assert(read_file_text(target) == payload);
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ndir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+
+                bool second_threw = false;
+                const std::string other = "{\"id\":\"other\"}";
+                try {
+                    write_file_atomic_noreplace(target, other.data(), other.size(), {}, &ops);
+                } catch (const std::exception& ex) {
+                    second_threw = std::string(ex.what()).find("already exists") != std::string::npos;
+                }
+                assert(second_threw);
+                assert(!link_called);
+                assert(read_file_text(target) == payload);
+                remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ndir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+#endif
+                std::printf("atomic_noreplace_backend=%s (verified)\n", backend.c_str());
+                std::fflush(stdout);
+                ++passed_cases;
+            }
         }
-        assert(write_threw);
-        write_threw = false;
-        try {
-            write_file_atomic(ro_dir / "sample.info.json", "{}", 2);
-        } catch (const std::exception&) {
-            write_threw = true;
+
+        // Unwritable destination must throw on write_file_atomic_noreplace and write_file_atomic.
+        // Test an invalid parent file (ENOTDIR, fails even as root) and chmod 0500 when non-root.
+        fs::path not_a_dir = tmp / "not_a_dir";
+        write_file_atomic(not_a_dir, "x", 1);
+        auto expect_unwritable = [&](const fs::path& bad_target) {
+            bool noreplace_threw = false;
+            try {
+                write_file_atomic_noreplace(bad_target, "{}", 2);
+            } catch (const std::exception&) {
+                noreplace_threw = true;
+            }
+            assert(noreplace_threw);
+            bool atomic_threw = false;
+            try {
+                write_file_atomic(bad_target, "{}", 2);
+            } catch (const std::exception&) {
+                atomic_threw = true;
+            }
+            assert(atomic_threw);
+        };
+        expect_unwritable(not_a_dir / "sample.info.json");
+
+        if (::geteuid() != 0) {
+            fs::path ro_dir = tmp / "readonly";
+            fs::create_directories(ro_dir, ec);
+            ::chmod(ro_dir.c_str(), 0500);
+            expect_unwritable(ro_dir / "sample.info.json");
+            ::chmod(ro_dir.c_str(), 0700);
         }
-        ::chmod(ro_dir.c_str(), 0700);
         fs::remove_all(tmp, ec);
-        assert(write_threw);
+        ++passed_cases;
     }
 
-    std::puts("subs_and_youtube_test PASSED");
+    std::printf("subs_and_youtube_test PASSED (%d passed, 0 failed)\n", passed_cases);
     return 0;
 }

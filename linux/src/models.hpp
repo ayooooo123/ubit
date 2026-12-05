@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <cerrno>
 #include <cstdio>
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/syscall.h>
 #endif
 
@@ -563,14 +563,80 @@ inline void write_file_atomic(const fs::path& p, const void* data, size_t len) {
     }
 }
 
+inline constexpr const char* atomic_noreplace_backend() {
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_renameat2)
+    return "linux_renameat2_noreplace";
+#elif defined(__APPLE__)
+    return "apple_renamex_excl";
+#else
+    return "posix_link";
+#endif
+}
+
+struct AtomicPublishOps {
+    std::function<void(int, const fs::path&)> after_open_fn;
+    std::function<int(int)> fsync_fn;
+    std::function<int(int)> close_fn;
+    std::function<int(const char*, const char*)> rename_excl_fn;
+    std::function<int(const char*, const char*)> link_fn;
+    std::function<int(const char*, struct stat*)> lstat_fn;
+    std::function<int(const char*, const char*)> rename_fn;
+    std::function<int(const char*)> unlink_fn;
+};
+
 inline void write_file_atomic_noreplace(
     const fs::path& p,
     const void* data,
     size_t len,
-    const std::function<void()>& before_publish = {}
+    const std::function<void()>& before_publish = {},
+    const AtomicPublishOps* ops = nullptr
 ) {
     std::error_code ec;
     if (!p.parent_path().empty()) fs::create_directories(p.parent_path(), ec);
+
+    auto do_fsync = [&](int fd) -> int {
+        return (ops && ops->fsync_fn) ? ops->fsync_fn(fd) : ::fsync(fd);
+    };
+    auto do_close = [&](int fd) -> int {
+        return (ops && ops->close_fn) ? ops->close_fn(fd) : ::close(fd);
+    };
+    auto do_rename_excl = [&](const char* src, const char* dst) -> int {
+        if (ops && ops->rename_excl_fn) return ops->rename_excl_fn(src, dst);
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_renameat2)
+#ifndef RENAME_NOREPLACE
+        constexpr unsigned int kRenameNoReplace = 1u << 0;
+#else
+        constexpr unsigned int kRenameNoReplace = RENAME_NOREPLACE;
+#endif
+        return (int)::syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, kRenameNoReplace);
+#elif defined(__APPLE__)
+        return ::renamex_np(src, dst, RENAME_EXCL);
+#else
+        (void)src;
+        (void)dst;
+        errno = ENOSYS;
+        return -1;
+#endif
+    };
+    auto do_link = [&](const char* src, const char* dst) -> int {
+        return (ops && ops->link_fn) ? ops->link_fn(src, dst) : ::link(src, dst);
+    };
+    auto do_lstat = [&](const char* path, struct stat* st) -> int {
+        return (ops && ops->lstat_fn) ? ops->lstat_fn(path, st) : ::lstat(path, st);
+    };
+    auto do_rename = [&](const char* src, const char* dst) -> int {
+        return (ops && ops->rename_fn) ? ops->rename_fn(src, dst) : ::rename(src, dst);
+    };
+    auto do_unlink = [&](const char* path) -> int {
+        return (ops && ops->unlink_fn) ? ops->unlink_fn(path) : ::unlink(path);
+    };
+    auto is_capability_error = [](int err) -> bool {
+        if (err == EINVAL || err == EOPNOTSUPP || err == ENOSYS || err == EPERM || err == EXDEV) return true;
+#ifdef ENOTSUP
+        if (err == ENOTSUP) return true;
+#endif
+        return false;
+    };
 
     auto write_all_fd = [&](int fd) -> bool {
         size_t off = 0;
@@ -593,87 +659,112 @@ inline void write_file_atomic_noreplace(
     const uint64_t pid = (uint64_t)::getpid();
 #endif
 
+    // Set up cleanup guard before open() with zero-allocation references so no subsequent
+    // allocation or exception can leak the descriptor or staging file.
+    struct StageGuard {
+        const fs::path& path;
+        const AtomicPublishOps* ops = nullptr;
+        int fd = -1;
+        bool unlink_on_exit = false;
+        ~StageGuard() noexcept {
+            if (fd >= 0) {
+                if (ops && ops->close_fn) (void)ops->close_fn(fd);
+                else (void)::close(fd);
+                fd = -1;
+            }
+            if (unlink_on_exit && !path.empty()) {
+                if (ops && ops->unlink_fn) (void)ops->unlink_fn(path.c_str());
+                else (void)::unlink(path.c_str());
+            }
+        }
+    };
+
     fs::path tmp;
-    int fd = -1;
+    StageGuard guard{tmp, ops};
     for (int attempt = 0; attempt < 64; ++attempt) {
         uint64_t seq = ++tmp_seq;
         tmp = p;
         tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq) + "." + std::to_string(attempt);
-        fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
-        if (fd >= 0) break;
+        int opened = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (opened >= 0) {
+            guard.fd = opened;
+            guard.unlink_on_exit = true;
+            break;
+        }
         if (errno != EEXIST) throw std::runtime_error("Cannot write " + p.string());
     }
-    if (fd < 0) throw std::runtime_error("Cannot allocate staging file for " + p.string());
+    if (guard.fd < 0) throw std::runtime_error("Cannot allocate staging file for " + p.string());
 
-    struct TmpGuard {
-        fs::path path;
-        bool active = true;
-        ~TmpGuard() { if (active && !path.empty()) ::unlink(path.c_str()); }
-    } guard{tmp, true};
+    if (ops && ops->after_open_fn) ops->after_open_fn(guard.fd, tmp);
 
-    if (!write_all_fd(fd)) {
-        ::close(fd);
-        throw std::runtime_error("Disk write failed: " + p.string());
+    if (!write_all_fd(guard.fd)) {
+        int werr = errno;
+        throw std::runtime_error("Disk write failed: " + p.string() + ": " + std::strerror(werr));
     }
-    ::fsync(fd);
-    ::close(fd);
+    while (do_fsync(guard.fd) != 0) {
+        if (errno == EINTR) continue;
+        int serr = errno;
+        throw std::runtime_error("Disk fsync failed: " + p.string() + ": " + std::strerror(serr));
+    }
+    int fd_to_close = guard.fd;
+    guard.fd = -1;
+    if (do_close(fd_to_close) != 0) {
+        int cerr = errno;
+        throw std::runtime_error("Disk close failed: " + p.string() + ": " + std::strerror(cerr));
+    }
 
     if (before_publish) before_publish();
 
-#if defined(__linux__) && defined(SYS_renameat2)
-    {
-#ifndef RENAME_NOREPLACE
-        constexpr unsigned int kRenameNoReplace = 1u << 0;
-#else
-        constexpr unsigned int kRenameNoReplace = RENAME_NOREPLACE;
-#endif
-        if (::syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, p.c_str(), kRenameNoReplace) == 0) {
-            guard.active = false;
-            return;
-        }
-        if (errno == EEXIST) {
-            throw std::runtime_error("Destination already exists: " + p.string());
-        }
+    if (do_rename_excl(tmp.c_str(), p.c_str()) == 0) {
+        guard.unlink_on_exit = false;
+        return;
     }
-#elif defined(__APPLE__)
-    {
-        if (::renamex_np(tmp.c_str(), p.c_str(), RENAME_EXCL) == 0) {
-            guard.active = false;
-            return;
-        }
-        if (errno == EEXIST) {
-            throw std::runtime_error("Destination already exists: " + p.string());
-        }
+    int rerr = errno;
+    if (rerr == EEXIST) {
+        throw std::runtime_error("Destination already exists: " + p.string());
     }
-#endif
+    if (!is_capability_error(rerr)) {
+        throw std::runtime_error("Cannot atomically publish " + p.string() + ": " + std::strerror(rerr));
+    }
 
-    if (::link(tmp.c_str(), p.c_str()) == 0) {
-        return; // guard unlinks tmp
+    if (do_link(tmp.c_str(), p.c_str()) == 0) {
+        guard.unlink_on_exit = false;
+        if (do_unlink(tmp.c_str()) != 0 && errno != ENOENT) {
+            int uerr = errno;
+            throw std::runtime_error(
+                "Published " + p.string() + " but failed to remove staging file " + tmp.string() + ": " + std::strerror(uerr)
+            );
+        }
+        return;
     }
     int lerr = errno;
     if (lerr == EEXIST) {
         throw std::runtime_error("Destination already exists: " + p.string());
     }
-    if (lerr != EPERM && lerr != EOPNOTSUPP && lerr != ENOSYS && lerr != EXDEV && lerr != EINVAL
-#ifdef ENOTSUP
-        && lerr != ENOTSUP
-#endif
-    ) {
-        throw std::runtime_error("Cannot publish " + p.string() + ": " + std::strerror(lerr));
+    if (!is_capability_error(lerr)) {
+        throw std::runtime_error("Cannot atomically publish " + p.string() + ": " + std::strerror(lerr));
     }
 
-    int dfd = ::open(p.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
-    if (dfd < 0) {
-        if (errno == EEXIST) throw std::runtime_error("Destination already exists: " + p.string());
-        throw std::runtime_error("Cannot write " + p.string());
+    // Fallback for file systems that lack both no-replace rename and hard links (e.g. WASI without
+    // path_link, FUSE mounts, Android/Termux shared storage). Publish via plain rename(2) only on a
+    // confirmed ENOENT lookup; any other lookup error (e.g. EPERM/EACCES) fails cleanly and removes
+    // the stage. First-writer-wins is not guaranteed on this fallback path: between lstat(2)
+    // returning ENOENT and rename(2), another writer can create the destination and rename(2) will
+    // replace it (publishing the fsynced staged file still guarantees the file is never truncated).
+    struct stat dst_st{};
+    if (do_lstat(p.c_str(), &dst_st) == 0) {
+        throw std::runtime_error("Destination already exists: " + p.string());
     }
-    if (!write_all_fd(dfd)) {
-        ::close(dfd);
-        ::unlink(p.c_str());
-        throw std::runtime_error("Disk write failed: " + p.string());
+    int st_err = errno;
+    if (st_err != ENOENT) {
+        throw std::runtime_error("Cannot verify destination absence " + p.string() + ": " + std::strerror(st_err));
     }
-    ::fsync(dfd);
-    ::close(dfd);
+    if (do_rename(tmp.c_str(), p.c_str()) == 0) {
+        guard.unlink_on_exit = false;
+        return;
+    }
+    int perr = errno;
+    throw std::runtime_error("Cannot publish " + p.string() + ": " + std::strerror(perr));
 }
 
 // MARK: - Settings

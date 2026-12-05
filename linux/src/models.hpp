@@ -746,9 +746,11 @@ inline void write_file_atomic_noreplace(
     }
 
     // Fallback for file systems that lack both no-replace rename and hard links (e.g. WASI without
-    // path_link, FUSE mounts, Android/Termux shared storage). Publish only on a confirmed ENOENT
-    // lookup just before rename(2); any other lookup error (e.g. EPERM/EACCES) fails cleanly and
-    // removes the stage so an existing file is never silently overwritten.
+    // path_link, FUSE mounts, Android/Termux shared storage). Publish via plain rename(2) only on a
+    // confirmed ENOENT lookup; any other lookup error (e.g. EPERM/EACCES) fails cleanly and removes
+    // the stage. First-writer-wins is not guaranteed on this fallback path: between lstat(2)
+    // returning ENOENT and rename(2), another writer can create the destination and rename(2) will
+    // replace it (publishing the fsynced staged file still guarantees the file is never truncated).
     struct stat dst_st{};
     if (do_lstat(p.c_str(), &dst_st) == 0) {
         throw std::runtime_error("Destination already exists: " + p.string());

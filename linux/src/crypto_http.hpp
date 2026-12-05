@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
+#include <cmath>
+#include <sstream>
 #include <algorithm>
 #include <unistd.h>
 #include <fcntl.h>

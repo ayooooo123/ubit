@@ -523,7 +523,9 @@ public enum CLIRunner {
 
     private static func runInfo(_ args: [String], formatsOnly: Bool) async -> Int32 {
         let jsonMode = args.contains("--json")
-        var cookieSrc = Settings.load().cookies
+        let settings = Settings.load()
+        var cookieSrc = settings.cookies
+        var opts = DownloadRequestOptions.from(settings: settings)
         var targetURL: String?
         var i = 0
         while i < args.count {
@@ -531,18 +533,25 @@ public enum CLIRunner {
             if a == "--json" { /* handled */ }
             else if a == "--cookies" && i + 1 < args.count { i += 1; cookieSrc = args[i] }
             else if a == "--no-cookies" { cookieSrc = "none" }
+            else if a == "--referer" && i + 1 < args.count { i += 1; opts.referer = args[i] }
+            else if a == "--user-agent" && i + 1 < args.count { i += 1; opts.userAgent = args[i] }
+            else if a == "--header" && i + 1 < args.count, let colon = args[i + 1].firstIndex(of: ":") {
+                let k = String(args[i + 1][..<colon]).trimmingCharacters(in: .whitespaces)
+                let v = String(args[i + 1][args[i + 1].index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                opts.extraHeaders[k] = v
+                i += 1
+            }
             else if !a.hasPrefix("-") && targetURL == nil { targetURL = a }
             i += 1
         }
         guard let url = targetURL else {
-            fputs("Usage: ubit \(formatsOnly ? "formats" : "info") <url> [--json]\n", stderr)
+            fputs("Usage: ubit \(formatsOnly ? "formats" : "info") <url> [--json] [--referer URL] [--user-agent UA] [--header 'Key: Value']\n", stderr)
             return 2
         }
 
-        let settings = Settings.load()
-        var opts = DownloadRequestOptions.from(settings: settings)
         opts.cookieSource = cookieSrc
         let engine = DownloadEngine()
+
 
         do {
             let info = try await engine.extract(url: url, settings: settings, options: opts)
@@ -803,8 +812,8 @@ public enum CLIRunner {
           ubit                          Open the native macOS app
           ubit <url>...                 Download, as `ubit get`
           ubit get <url>... [flags]     Download media (see `ubit get --help`)
-          ubit info <url> [--json]      Title, formats, subtitles, playlist items
-          ubit formats <url> [--json]   List all stream formats for `-f`
+          ubit info <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]   Title, formats, subtitles, playlist items
+          ubit formats <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]   List all stream formats for `-f`
           ubit list [--json]            Downloads across the app and CLI
           ubit subs [add|remove|check]  Subscribe to channels and playlists
           ubit settings [name [value]]  View or modify shared app/CLI settings
@@ -870,8 +879,8 @@ public enum CLIRunner {
 
         ## Commands
         - `ubit get <url>... [flags]` — Download video/audio. Prefer `--json` (NDJSON events on stdout) or `--quiet` (prints only final saved file path(s), one per line).
-        - `ubit info <url> --json` — Probe metadata (`id`, `title`, `site`, `author`, `duration`, `isLive`, `isDRM`, `formats`, `subtitles`, `chapters`, `entries`) without downloading.
-        - `ubit formats <url> --json` — Return JSON array of `MediaFormat` objects (`id`, `ext`, `proto`, `vcodec`, `acodec`, `width`, `height`, `fps`, `bitrate`, `filesize`).
+        - `ubit info <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]` — Probe metadata (`id`, `title`, `site`, `author`, `duration`, `isLive`, `isDRM`, `formats`, `subtitles`, `chapters`, `entries`) without downloading.
+        - `ubit formats <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]` — Return JSON array of `MediaFormat` objects (`id`, `ext`, `proto`, `vcodec`, `acodec`, `width`, `height`, `fps`, `bitrate`, `filesize`). For streams captured from embed player pages, pass `--referer` (the player frame URL) and/or `--header "Origin: <player frame origin>"` as supplied by the sniffer.
         - `ubit list --json` — Return JSON array of library/queue items (`id`, `url`, `title`, `state`, `path`, `downloadedBytes`, `totalBytes`).
         - `ubit subs [list|add <url>|remove <n>|check] [--json] [--quiet]` — Manage channel/playlist subscriptions.
         - `ubit settings [key [value]] [--json]` — Read or mutate persistent settings (`\(AppPaths.settingsFile.path)`).

@@ -55,7 +55,17 @@ public enum HLSEngine {
 
     private static func resolve(_ rel: String, base: URL) -> String {
         if rel.hasPrefix("http://") || rel.hasPrefix("https://") { return rel }
-        return URL(string: rel, relativeTo: base)?.absoluteURL.absoluteString ?? rel
+        guard let resolved = URL(string: rel, relativeTo: base)?.absoluteURL else { return rel }
+        // Tokenized CDNs (e.g. signed HLS) put the auth token in the playlist's query
+        // while listing segment/init/key URIs without it; the server requires the same
+        // query on every request. Inherit it when the reference carries no query of its own.
+        if var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false),
+           (comps.query ?? "").isEmpty,
+           let baseQuery = URLComponents(url: base, resolvingAgainstBaseURL: false)?.query, !baseQuery.isEmpty {
+            comps.query = baseQuery
+            if let withQuery = comps.url { return withQuery.absoluteString }
+        }
+        return resolved.absoluteString
     }
 
     private static func parseByteRange(_ s: String, prevEnd: inout Int64) -> ByteRange? {

@@ -1200,6 +1200,11 @@ public final class UBitAppDelegate: NSObject, NSApplicationDelegate {
             setupStatusItem()
         }
 
+        // Auto-refresh browser-captured streams whose links expired: replay the
+        // source page in the built-in browser and re-capture the manifest.
+        QueueManager.shared.recaptureProvider = { pageURL, kind in
+            await BrowserWindowController.shared.recapture(pageURL: pageURL, kind: kind)
+        }
         // Start local UNIX domain socket server for `ubit open` & `ubit browse`
         LocalIPC.startServer { [weak self] msg in
             Task { @MainActor [weak self] in

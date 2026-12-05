@@ -64,10 +64,18 @@ public struct SniffedMediaItem: Identifiable, Hashable, Sendable {
         } else {
             opts.referer = pageURL
         }
-        if let rawOrigin = frameOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawOrigin.isEmpty, rawOrigin != "null" {
-            opts.extraHeaders["Origin"] = rawOrigin
+        var origin = frameOrigin?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if origin.isEmpty || origin == "null" {
+            origin = ""
+            // Derive the embedding frame's origin from its URL when the sandbox
+            // reports it as "null" (e.g. credentialless iframes).
+            if let fu = URL(string: cleanFrame), let scheme = fu.scheme, let host = fu.host {
+                let portSuffix = fu.port.map { ":\($0)" } ?? ""
+                origin = "\(scheme)://\(host)\(portSuffix)"
+            }
         }
+        if !origin.isEmpty { opts.extraHeaders["Origin"] = origin }
         opts.userAgent = (userAgent?.isEmpty == false) ? userAgent : HTTPClient.defaultBrowserUA
         opts.cookieSource = "builtin"
         opts.customTitle = Self.resolveTitle(itemTitle: title, livePageTitle: livePageTitle, fallbackURL: url)
@@ -475,7 +483,49 @@ public enum BrowserSnifferScript {
           }
         });
       };
+
       setInterval(scanMediaElements, 1200);
+
+      // Hands-off start: many embed players wait on a poster/big-play button
+      // before fetching any manifest. Nudge playback (muted autoplay is always
+      // allowed) so capture works without manual interaction; capped so a page
+      // left open stops getting nudged after ~2 minutes.
+      let nudgeCount = 0;
+      const nudgePlayback = () => {
+        try {
+          document.querySelectorAll('[id*="bigPlay" i], button[aria-label*="play" i], .jw-bigplay')
+            .forEach(b => { if (b.offsetParent !== null) b.click(); });
+          document.querySelectorAll('video').forEach(v => {
+            v.muted = true;
+            v.autoplay = true;
+            const p = v.play();
+            if (p && p.catch) p.catch(() => {});
+          });
+        } catch {}
+      };
+      const nudgeTimer = setInterval(() => {
+        if (++nudgeCount > 12) { clearInterval(nudgeTimer); return; }
+        nudgePlayback();
+      }, 10000);
+      nudgePlayback();
+
+      // Performance-resource safety net: some players fetch manifests through
+      // opaque or wasm-mediated paths the hooks above never see. The resource
+      // timing buffer still records them, so poll it for media-looking URLs.
+      let lastPerfCount = 0;
+      const scanPerformanceEntries = () => {
+        try {
+          const entries = performance.getEntriesByType('resource');
+          if (entries.length <= lastPerfCount) return;
+          const fresh = entries.slice(lastPerfCount);
+          lastPerfCount = entries.length;
+          for (const e of fresh) {
+            const k = classify(e.name, '', '');
+            if (k) post(e.name, k, '');
+          }
+        } catch {}
+      };
+      setInterval(scanPerformanceEntries, 1500);
 
       if (window === window.top) {
         // Follow top-level SPA pushState/replaceState address changes (e.g. YouTube video-to-video navigation)
@@ -730,5 +780,48 @@ public final class BrowserWindowController {
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
         }
+    }
+
+    /// Re-opens `pageURL` in the built-in browser and waits (up to ~4 min) for a
+    /// fresh sniffed manifest of `kind`. Returns its URL, or nil on timeout.
+    /// Used to auto-refresh browser-captured streams whose links expired.
+    public func recapture(pageURL: String, kind: String) async -> String? {
+        let known = Set(model.detectedMedia.map(\.url))
+        show(url: pageURL)
+        let deadline = Date().addingTimeInterval(240)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if Self.pickFreshMedia(in: model.detectedMedia, knownURLs: known, kind: kind, previousURL: nil) != nil {
+                // hls.js loads the master and its renditions within milliseconds of
+                // each other; give the burst a moment to settle before choosing.
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if let settled = Self.pickFreshMedia(
+                    in: model.detectedMedia, knownURLs: known, kind: kind, previousURL: nil
+                ) {
+                    return settled.url
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Picks the best recaptured manifest from a newest-first media list.
+    /// `detectedMedia` is newest-first (`insert(at: 0)`), so `last(where:)`
+    /// is the OLDEST new item — for HLS the master playlist that hls.js loads
+    /// before any per-rendition playlist. `previousURL` (optional) prefers an
+    /// item whose last path component matches the expired stream's (host and
+    /// token rotate between sessions, the file name does not).
+    public static func pickFreshMedia(
+        in media: [SniffedMediaItem], knownURLs: Set<String>, kind: String, previousURL: String?
+    ) -> SniffedMediaItem? {
+        let fresh = media.filter { $0.kind == kind && !knownURLs.contains($0.url) }
+        if let previousURL {
+            let prevName = URL(string: previousURL)?.lastPathComponent
+            if let prevName, !prevName.isEmpty,
+               let match = fresh.last(where: { URL(string: $0.url)?.lastPathComponent == prevName }) {
+                return match
+            }
+        }
+        return fresh.last
     }
 }

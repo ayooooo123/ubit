@@ -1,0 +1,20 @@
+{
+  "videos": [
+    {
+      "video_id": "SampleVid001",
+      "video_name": "Episode One",
+      "date_published": "2024-09-06T02:31:25Z",
+      "duration": "1:02:03",
+      "thumbnail_url": "https://cdn.example.test/thumbs/1.jpg",
+      "view_count": 500
+    },
+    {
+      "video_id": "SampleVid002",
+      "video_name": "Episode Two",
+      "date_published": "2024-05-18T12:00:00Z",
+      "duration": "15:30",
+      "thumbnail_url": "https://cdn.example.test/thumbs/2.jpg",
+      "view_count": 320
+    }
+  ]
+}

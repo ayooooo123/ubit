@@ -230,13 +230,15 @@ inline void print_llm_manifest() {
         "- `ubit list --json` — Return JSON array of library items.\n"
         "- `ubit subs [list|add <url>|remove <n>|check] [--json] [--quiet]` — Manage channel/playlist subscriptions.\n"
         "- `ubit settings [key [value]] [--json]` — Read or mutate persistent settings (`%s`).\n"
-        "- `ubit sites --json` — Return JSON array of 36 built-in site extractors.\n\n"
+        "- `ubit sites --json` — Return JSON array of 37 built-in site extractors.\n\n"
         "## High-Leverage Flags for Agents (`ubit get`)\n"
         "- `--json` — Emit NDJSON events: `start`, `info`, `progress`, `process`, `done`, `error`, `stopped`.\n"
         "- `--quiet` — Print ONLY saved absolute file paths to stdout.\n"
         "- `--no-library` — Omit ephemeral agent scratch downloads from user library.\n"
         "- `--section START-END` — Keyframe-accurate `sidx` HTTP byte-range clip trim (e.g. `0:30-1:00`).\n"
         "- `-q <best|2160|1440|1080|720|480|360>` / `-f <vid+aid>` / `-a` (audio only).\n"
+        "- `--subs-only --sub-langs en` — Download only WebVTT `.vtt` subtitle sidecars without fetching media.\n"
+        "- `--info-json` — Write a `.info.json` metadata sidecar beside saved files.\n"
         "- `UBIT_CONFIG_DIR=/tmp/agent-ubit` — Isolate state per agent sandbox.\n\n"
         "## Exit Codes\n"
         "- `0` = done, `1` = download/extractor error, `2` = bad usage, `130` = interrupted (resumable on re-run).\n",
@@ -256,7 +258,7 @@ inline void print_main_help() {
         "  ubit list [--json]            Downloads across the app and CLI\n"
         "  ubit subs [add|remove|check]  Subscribe to channels and playlists\n"
         "  ubit settings [name [value]]  View or modify shared settings\n"
-        "  ubit sites [--json]           List all 36 built-in site extractors\n"
+        "  ubit sites [--json]           List all 37 built-in site extractors\n"
         "  ubit version\n"
         "  ubit --llms                   Print machine-readable contract for AI agents\n\n"
         "Exit codes: 0 done, 1 failed, 2 bad usage, 130 stopped with Ctrl-C (run again to resume).\n",
@@ -274,7 +276,7 @@ inline void print_get_help() {
         "  -q, --quality Q               best, 2160, 1440, 1080, 720, 480, 360\n"
         "  -f, --format IDS              Exact format ID(s), e.g. 399+140\n"
         "      --compatible / --best-codec\n"
-        "      --subs / --sub-langs L / --sub-files\n"
+        "      --subs / --sub-langs L / --sub-files / --subs-only / --info-json\n"
         "  -i, --input FILE              Read URLs one per line (- reads stdin)\n"
         "      --playlist / --no-playlist / --items 1,3,5-7\n"
         "      --section 1:00-2:30       Keyframe-accurate sidx byte-range clip trim\n"
@@ -286,7 +288,32 @@ inline void print_get_help() {
     );
 }
 
-inline int run_get(const std::vector<std::string>& args) {
+using GetExtractHook = std::function<MediaInfo(const std::string& url, const HTTPClient& client, bool subs_only)>;
+using GetDownloadHook = std::function<fs::path(
+    const std::string& url,
+    const MediaInfo* pre_extracted,
+    const Settings& settings,
+    const DownloadOpts& opts,
+    const EventCallbacks& cb,
+    std::atomic<bool>& cancel_flag
+)>;
+
+inline int run_get(
+    const std::vector<std::string>& args,
+    const GetExtractHook& extract_fn = [](const std::string& u, const HTTPClient& c, bool subs_only) {
+        return ExtractorRegistry::extract(u, c, subs_only);
+    },
+    const GetDownloadHook& download_fn = [](
+        const std::string& u,
+        const MediaInfo* pre,
+        const Settings& s,
+        const DownloadOpts& o,
+        const EventCallbacks& cb,
+        std::atomic<bool>& cf
+    ) {
+        return download_single_item(u, pre, s, o, cb, cf);
+    }
+) {
     for (const auto& a : args) if (a == "-h" || a == "--help") { print_get_help(); return 0; }
     Settings settings = Settings::load();
     DownloadOpts opts = DownloadOpts::from_settings(settings);
@@ -317,6 +344,8 @@ inline int run_get(const std::vector<std::string>& args) {
             else if (a == "--subs") opts.download_subs = true;
             else if (a == "--sub-langs") { opts.download_subs = true; opts.sub_langs = next(); }
             else if (a == "--sub-files") opts.external_subs = true;
+            else if (a == "--subs-only") { opts.subs_only = true; opts.download_subs = true; opts.external_subs = true; }
+            else if (a == "--info-json") opts.write_info_json = true;
             else if (a == "-i" || a == "--input") input_file = next();
             else if (a == "--playlist") force_pl = true;
             else if (a == "--no-playlist") no_pl = true;
@@ -423,15 +452,15 @@ inline int run_get(const std::vector<std::string>& args) {
 
         try {
             HTTPClient probe_client = make_http_client(settings, opts);
-            MediaInfo initial = ExtractorRegistry::extract(u, probe_client);
+            MediaInfo initial = extract_fn(u, probe_client, opts.subs_only);
             if (!initial.entries.empty() && initial.formats.empty()) {
                 DownloadOpts pl_opts = opts;
                 pl_opts.playlist_title = initial.title;
                 for (const auto& entry : initial.entries) {
-                    download_single_item(entry.url, nullptr, settings, pl_opts, cb, g_cancel_flag);
+                    download_fn(entry.url, nullptr, settings, pl_opts, cb, g_cancel_flag);
                 }
             } else {
-                download_single_item(u, &initial, settings, opts, cb, g_cancel_flag);
+                download_fn(u, &initial, settings, opts, cb, g_cancel_flag);
             }
         } catch (const InterruptedException&) {
             lib_item["state"] = "paused";
@@ -504,6 +533,7 @@ inline int run_info(const std::vector<std::string>& args, bool fmts_only) {
 
 } // namespace ubit
 
+#ifndef UBIT_NO_MAIN
 int main(int argc, char** argv) {
     using namespace ubit;
 #ifdef __wasi__
@@ -565,3 +595,4 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) all_args.emplace_back(argv[i]);
     return run_get(all_args);
 }
+#endif

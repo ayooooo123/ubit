@@ -184,7 +184,7 @@ public final class MainAppViewModel: ObservableObject {
             switch extErr {
             case .interactiveBrowserRequired, .loginRequired:
                 return true
-            case .unsupported, .notFound, .drmProtected:
+            case .unsupported, .notFound, .drmProtected, .rateLimited:
                 return false
             }
         }

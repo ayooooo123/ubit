@@ -3,6 +3,7 @@ import Foundation
 public enum HTTPError: LocalizedError, Equatable {
     case badURL(String)
     case status(Int, String)
+    case rateLimited(String, TimeInterval?)
     case staleLink(Int)
     case expiredBrowserStream(Int)
     case rangeUnsupported
@@ -12,6 +13,14 @@ public enum HTTPError: LocalizedError, Equatable {
         switch self {
         case .badURL(let u): return "Invalid URL: \(u)"
         case .status(let code, let u): return "HTTP \(code) from \(URL(string: u)?.host ?? u)"
+        case .rateLimited(let u, let retryAfter):
+            let host = URL(string: u)?.host ?? u
+            if let ra = retryAfter, ra.isFinite, ra > 0 {
+                let rounded = ra.rounded()
+                let secsText = Int(exactly: rounded).map(String.init) ?? String(format: "%.0f", rounded)
+                return "HTTP 429 (rate limited, retry after \(secsText)s) from \(host)"
+            }
+            return "HTTP 429 (rate limited) from \(host)"
         case .staleLink(let code): return "Stream link expired (HTTP \(code))"
         case .expiredBrowserStream(let code):
             return "Stream link expired (HTTP \(code)) and cannot be refreshed headlessly. Replay the video in uBit Browser (⌘B) to capture a fresh link."
@@ -319,6 +328,49 @@ public final class HTTPClient: @unchecked Sendable {
         return req
     }
 
+    public static let maxRetryAfterWaitSeconds: TimeInterval = 60.0
+
+    public static func parseRetryAfter(_ headerValue: String?, now: Date = Date()) -> TimeInterval? {
+        guard let raw = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let secs = Double(raw), secs.isFinite, secs >= 0 {
+            return secs
+        }
+        let fmts = [
+            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+            "EEEE, dd-MMM-yy HH:mm:ss 'GMT'",
+            "EEE MMM d HH:mm:ss yyyy",
+        ]
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        for fmt in fmts {
+            df.dateFormat = fmt
+            if let date = df.date(from: raw) {
+                return max(0, date.timeIntervalSince(now))
+            }
+        }
+        return nil
+    }
+
+    /// Computes retry sleep duration in seconds for an HTTP error status, honouring `Retry-After`.
+    /// Returns `nil` when the response should not be retried (e.g. `Retry-After` exceeds `maxRetryAfter`).
+    public static func retryDelay(
+        statusCode: Int,
+        retryAfterHeader: String?,
+        attempt: Int,
+        maxRetryAfter: TimeInterval = maxRetryAfterWaitSeconds,
+        now: Date = Date()
+    ) -> TimeInterval? {
+        guard [429, 500, 502, 503, 504].contains(statusCode) else { return nil }
+        if (statusCode == 429 || statusCode == 503), let ra = parseRetryAfter(retryAfterHeader, now: now) {
+            if ra > maxRetryAfter { return nil }
+            return ra
+        }
+        return 0.4 * Double(1 << max(0, attempt))
+    }
+
     public func fetchData(
         url: String,
         method: String = "GET",
@@ -353,9 +405,17 @@ public final class HTTPClient: @unchecked Sendable {
                 if http.statusCode == 403 || http.statusCode == 410 {
                     throw HTTPError.status(http.statusCode, url)
                 }
-                if [429, 500, 502, 503, 504].contains(http.statusCode) && attempt + 1 < retries {
-                    try await Task.sleep(nanoseconds: UInt64(400_000_000 * (1 << attempt)))
+                let retryAfterHeader = http.value(forHTTPHeaderField: "Retry-After")
+                if attempt + 1 < retries,
+                   let delay = Self.retryDelay(statusCode: http.statusCode, retryAfterHeader: retryAfterHeader, attempt: attempt) {
+                    if delay > 0 {
+                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    }
                     continue
+                }
+                if http.statusCode == 429 {
+                    let ra = Self.parseRetryAfter(retryAfterHeader)
+                    throw HTTPError.rateLimited(url, ra)
                 }
                 throw HTTPError.status(http.statusCode, url)
             } catch is CancellationError {

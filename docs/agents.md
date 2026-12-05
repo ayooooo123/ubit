@@ -74,6 +74,10 @@ Top-level JSON fields returned by `ubit info --json`:
 
 For Substack, a publication URL lists its free video and audio posts as `entries`, and uBit refuses subscriber-only posts. uBit waits about 1 s between Substack requests, so a large publication takes a while to list.
 
+For BitChute, channel URLs (`https://www.bitchute.com/channel/<slug-or-id>/`) list paginated video `entries`, and video URLs (`https://www.bitchute.com/video/<id>/`) resolve the direct MP4 stream.
+
+To download only WebVTT transcripts without downloading media bytes, pass `--subs-only --sub-langs en`. Add `--info-json` to write a `<stem>.info.json` metadata sidecar beside the saved subtitle or media file.
+
 ---
 
 ## 3. Streaming NDJSON Event Protocol (`ubit get --json`)

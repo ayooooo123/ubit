@@ -2076,6 +2076,7 @@ public:
 
     static std::vector<MediaFormat> extract_formats(const HTTPClient& client, const std::string& pl_url, const std::map<std::string, std::string>& hdrs = {}, const std::string& pfx = "hls") {
         auto resp = client.fetch(pl_url, "GET", hdrs);
+        if (resp.status == 429) throw RateLimitException("HTTP 429 (rate limited)");
         if (resp.status < 200 || resp.status >= 300) return {};
         std::string txt = resp.text();
         ParsedURL base = ParsedURL::parse(resp.final_url.empty() ? pl_url : resp.final_url);
@@ -2550,6 +2551,26 @@ struct SponsorAndSubs {
             if (!body.empty()) cues.push_back({body, s, e});
         }
         return cues;
+    }
+
+    static std::string format_vtt(const std::vector<Chapter>& cues) {
+        auto fmt_ts = [](double sec) -> std::string {
+            int64_t ms = (int64_t)std::llround(std::max(0.0, sec) * 1000.0);
+            int64_t h = ms / 3600000;
+            int64_t m = (ms % 3600000) / 60000;
+            int64_t s = (ms % 60000) / 1000;
+            int64_t f = ms % 1000;
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld.%03lld",
+                          (long long)h, (long long)m, (long long)s, (long long)f);
+            return std::string(buf);
+        };
+        std::string out = "WEBVTT\n\n";
+        for (const auto& c : cues) {
+            out += fmt_ts(c.start_time) + " --> " + fmt_ts(c.end_time) + "\n";
+            out += c.title + "\n\n";
+        }
+        return out;
     }
 
     static void set_origin_xattr(const fs::path& file, const std::string& url) {

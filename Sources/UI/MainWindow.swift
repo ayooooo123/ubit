@@ -151,6 +151,7 @@ public final class MainAppViewModel: ObservableObject {
     @Published public var isProbingPreview: Bool = false
     @Published public var previewInfo: MediaInfo?
     @Published public var previewError: String?
+    @Published public var previewRequiresBrowser: Bool = false
     @Published public var chosenQuality: String = "best"
     @Published public var chosenSaveAs: String = "mp4"
     @Published public var chosenAudioOnly: Bool = false
@@ -178,9 +179,22 @@ public final class MainAppViewModel: ObservableObject {
         return t.hasPrefix("http://") || t.hasPrefix("https://") || (t.contains(".") && !t.contains(" ") && t.contains("/"))
     }
 
+    nonisolated public static func requiresInteractiveBrowser(for error: Error) -> Bool {
+        if let extErr = error as? ExtractorError {
+            switch extErr {
+            case .interactiveBrowserRequired, .loginRequired:
+                return true
+            case .unsupported, .notFound, .drmProtected:
+                return false
+            }
+        }
+        return false
+    }
+
     public func onOmniChanged(_ newValue: String) {
         probeTask?.cancel()
         previewError = nil
+        previewRequiresBrowser = false
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard looksLikeURL else {
             previewInfo = nil
@@ -200,21 +214,41 @@ public final class MainAppViewModel: ObservableObject {
                 let info = try await engine.extract(url: trimmed, settings: s, options: DownloadRequestOptions.from(settings: s))
                 guard !Task.isCancelled else { return }
                 self.previewInfo = info
+                self.previewRequiresBrowser = false
                 self.checkedEntryIDs = Set(info.entries.map(\.id))
                 self.isProbingPreview = false
             } catch {
                 guard !Task.isCancelled else { return }
                 self.previewInfo = nil
                 self.previewError = error.localizedDescription
+                self.previewRequiresBrowser = Self.requiresInteractiveBrowser(for: error)
                 self.isProbingPreview = false
             }
         }
+    }
+
+    public func openCurrentLinkInBrowser() {
+        let trimmed = omniInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        BrowserWindowController.shared.show(url: trimmed)
     }
 
     public func submitOmnibox() {
         let trimmed = omniInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if !looksLikeURL { return }
+
+        if previewRequiresBrowser {
+            BrowserWindowController.shared.show(url: trimmed)
+            omniInput = ""
+            isFromClipboard = false
+            previewInfo = nil
+            previewError = nil
+            previewRequiresBrowser = false
+            trimStart = ""
+            trimEnd = ""
+            return
+        }
 
         var opts = DownloadRequestOptions.from(settings: settings)
         opts.audioOnly = chosenAudioOnly
@@ -241,6 +275,7 @@ public final class MainAppViewModel: ObservableObject {
         isFromClipboard = false
         previewInfo = nil
         previewError = nil
+        previewRequiresBrowser = false
         trimStart = ""
         trimEnd = ""
     }
@@ -373,6 +408,7 @@ public struct MainWindowView: View {
                                 vm.omniInput = ""
                                 vm.previewInfo = nil
                                 vm.previewError = nil
+                                vm.previewRequiresBrowser = false
                                 vm.isFromClipboard = false
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -417,17 +453,25 @@ public struct MainWindowView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 10)
                 } else if let err = vm.previewError {
-                    HStack {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                    HStack(spacing: 10) {
+                        Image(systemName: vm.previewRequiresBrowser ? "safari.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(vm.previewRequiresBrowser ? Color.accentColor : Color.orange)
                         Text(err)
                             .font(.system(size: 12))
-                            .lineLimit(2)
+                            .lineLimit(3)
                         Spacer()
-                        Button("Open in Browser") {
-                            BrowserWindowController.shared.show(url: vm.omniInput)
+                        if vm.previewRequiresBrowser {
+                            Button("Open in Built-in Browser (⌘B)") {
+                                vm.openCurrentLinkInBrowser()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                        } else {
+                            Button("Open in Browser") {
+                                vm.openCurrentLinkInBrowser()
+                            }
+                            .controlSize(.small)
                         }
-                        .controlSize(.small)
                     }
                     .padding(10)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
@@ -820,7 +864,7 @@ private struct DownloadCardRow: View {
                     .buttonStyle(.borderless)
                     .help(item.isLive ? "Stop & Save Live Recording" : "Pause")
 
-                case .paused, .failed:
+                case .paused:
                     Button {
                         QueueManager.shared.resume(id: item.id)
                     } label: {
@@ -828,7 +872,27 @@ private struct DownloadCardRow: View {
                             .font(.system(size: 16))
                     }
                     .buttonStyle(.borderless)
-                    .help("Resume / Retry")
+                    .help("Resume")
+
+                case .failed:
+                    Button {
+                        BrowserWindowController.shared.show(url: item.pageURL ?? item.url)
+                    } label: {
+                        Label("Open in Browser", systemImage: "safari")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Open in Built-in Browser (⌘B)")
+
+                    Button {
+                        QueueManager.shared.resume(id: item.id)
+                    } label: {
+                        Image(systemName: "arrow.clockwise.circle")
+                            .font(.system(size: 16))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Retry")
 
                 case .done:
                     Button {
@@ -875,6 +939,9 @@ private struct DownloadCardRow: View {
                 }
             }
             Button("Get Info (⌘I)") { onInspect() }
+            Button("Open in Built-in Browser (⌘B)") {
+                BrowserWindowController.shared.show(url: item.pageURL ?? item.url)
+            }
             Button("Copy Source Link") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(item.url, forType: .string)

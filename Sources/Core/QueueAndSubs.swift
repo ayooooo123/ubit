@@ -194,6 +194,7 @@ public final class QueueManager {
     private var runningTasks: [String: Task<Void, Never>] = [:]
     private var liveStopFlags: [String: Bool] = [:]
     private var customOptionsByID: [String: DownloadRequestOptions] = [:]
+    private var preExtractedByID: [String: MediaInfo] = [:]
     private var sleepAssertionID: IOPMAssertionID = 0
     private var hasSleepAssertion = false
 
@@ -216,6 +217,7 @@ public final class QueueManager {
         title: String? = nil,
         thumbnail: String? = nil,
         preExtracted: MediaInfo? = nil,
+        pageURL: String? = nil,
         optionsOverride: DownloadRequestOptions? = nil
     ) {
         let settings = Settings.load()
@@ -235,9 +237,13 @@ public final class QueueManager {
             isAudio: isAudio,
             isLive: preExtracted?.isLive ?? false,
             formatID: opts.formatSelector,
-            section: opts.section
+            section: opts.section,
+            pageURL: pageURL ?? opts.sourcePageURL
         )
         customOptionsByID[item.id] = opts
+        if let preExtracted {
+            preExtractedByID[item.id] = preExtracted
+        }
         items.insert(item, at: 0)
         LibraryStore.shared.upsert(item)
         notifyChanged()
@@ -276,6 +282,8 @@ public final class QueueManager {
     public func cancelAndRemove(id: String, moveFileToTrash: Bool = false) {
         runningTasks[id]?.cancel()
         runningTasks.removeValue(forKey: id)
+        customOptionsByID.removeValue(forKey: id)
+        preExtractedByID.removeValue(forKey: id)
         if let item = items.first(where: { $0.id == id }), moveFileToTrash, let p = item.path {
             try? FileManager.default.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil)
         }
@@ -333,6 +341,7 @@ public final class QueueManager {
         items[idx].state = .extracting
         items[idx].error = nil
         let url = items[idx].url
+        let preExtracted = preExtractedByID[id]
         var opts = customOptionsByID[id] ?? DownloadRequestOptions.from(settings: settings)
         if items[idx].isAudio { opts.audioOnly = true }
         if let f = items[idx].formatID { opts.formatSelector = f }
@@ -345,6 +354,7 @@ public final class QueueManager {
             do {
                 _ = try await self.engine.downloadSingle(
                     url: url,
+                    preExtracted: preExtracted,
                     settings: settings,
                     options: opts,
                     shouldStopLive: { [weak self] in
@@ -360,6 +370,7 @@ public final class QueueManager {
                 // Handled by pause/cancel
             } catch {
                 await MainActor.run {
+                    self.preExtractedByID.removeValue(forKey: id)
                     if let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].state != .paused {
                         self.items[i].state = .failed
                         self.items[i].error = error.localizedDescription
@@ -415,6 +426,8 @@ public final class QueueManager {
             items[idx].etaSeconds = nil
             items[idx].stage = nil
             items[idx].finishedAt = Date()
+            customOptionsByID.removeValue(forKey: id)
+            preExtractedByID.removeValue(forKey: id)
             LibraryStore.shared.upsert(items[idx])
             if settings.removeFinished {
                 items.remove(at: idx)
@@ -427,6 +440,7 @@ public final class QueueManager {
             items[idx].state = .paused
             LibraryStore.shared.upsert(items[idx])
         case .error(let msg):
+            preExtractedByID.removeValue(forKey: id)
             items[idx].state = .failed
             items[idx].error = msg
             LibraryStore.shared.upsert(items[idx])

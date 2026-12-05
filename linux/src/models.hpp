@@ -579,6 +579,7 @@ struct AtomicPublishOps {
     std::function<int(int)> close_fn;
     std::function<int(const char*, const char*)> rename_excl_fn;
     std::function<int(const char*, const char*)> link_fn;
+    std::function<int(const char*, struct stat*)> lstat_fn;
     std::function<int(const char*, const char*)> rename_fn;
     std::function<int(const char*)> unlink_fn;
 };
@@ -619,6 +620,9 @@ inline void write_file_atomic_noreplace(
     };
     auto do_link = [&](const char* src, const char* dst) -> int {
         return (ops && ops->link_fn) ? ops->link_fn(src, dst) : ::link(src, dst);
+    };
+    auto do_lstat = [&](const char* path, struct stat* st) -> int {
+        return (ops && ops->lstat_fn) ? ops->lstat_fn(path, st) : ::lstat(path, st);
     };
     auto do_rename = [&](const char* src, const char* dst) -> int {
         return (ops && ops->rename_fn) ? ops->rename_fn(src, dst) : ::rename(src, dst);
@@ -742,12 +746,16 @@ inline void write_file_atomic_noreplace(
     }
 
     // Fallback for file systems that lack both no-replace rename and hard links (e.g. WASI without
-    // path_link, FUSE mounts, Android/Termux shared storage). Re-check that the destination is
-    // absent just before rename(2): publishing the fsynced staged file is atomic (cannot leave a
-    // truncated file), trading only kernel-enforced first-writer-wins on those file systems.
-    std::error_code st_ec;
-    if (fs::exists(fs::symlink_status(p, st_ec))) {
+    // path_link, FUSE mounts, Android/Termux shared storage). Publish only on a confirmed ENOENT
+    // lookup just before rename(2); any other lookup error (e.g. EPERM/EACCES) fails cleanly and
+    // removes the stage so an existing file is never silently overwritten.
+    struct stat dst_st{};
+    if (do_lstat(p.c_str(), &dst_st) == 0) {
         throw std::runtime_error("Destination already exists: " + p.string());
+    }
+    int st_err = errno;
+    if (st_err != ENOENT) {
+        throw std::runtime_error("Cannot verify destination absence " + p.string() + ": " + std::strerror(st_err));
     }
     if (do_rename(tmp.c_str(), p.c_str()) == 0) {
         guard.unlink_on_exit = false;

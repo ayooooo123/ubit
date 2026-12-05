@@ -633,6 +633,40 @@ int main() {
             }
             ++passed_cases;
 
+            // (a1-lstat-eperm) If destination lookup returns EPERM (not confirmed ENOENT) with an
+            // existing target, refuse to call plain rename(2), keep target unchanged, and remove stage.
+            {
+                fs::path ldir = tmp / "fault_lstat_eperm";
+                fs::create_directories(ldir, ec);
+                fs::path target = ldir / "sidecar.info.json";
+                write_file_atomic(target, payload.data(), payload.size());
+
+                bool rename_called = false;
+                AtomicPublishOps ops;
+                ops.rename_excl_fn = [](const char*, const char*) { errno = EPERM; return -1; };
+                ops.link_fn = [](const char*, const char*) { errno = EPERM; return -1; };
+                ops.lstat_fn = [](const char*, struct stat*) { errno = EPERM; return -1; };
+                ops.rename_fn = [&](const char* src, const char* dst) {
+                    rename_called = true;
+                    return ::rename(src, dst);
+                };
+
+                bool threw = false;
+                const std::string overwrite = "{\"id\":\"should_not_overwrite\"}";
+                try {
+                    write_file_atomic_noreplace(target, overwrite.data(), overwrite.size(), {}, &ops);
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                assert(threw);
+                assert(!rename_called);
+                assert(read_file_text(target) == payload);
+                int remaining = 0;
+                for (const auto& _ : fs::directory_iterator(ldir)) { (void)_; ++remaining; }
+                assert(remaining == 1);
+                ++passed_cases;
+            }
+
             // (a1-e2e) End-to-end download_single_item with EPERM from BOTH renameat2 and link()
             // (Termux shared storage / FAT-like overlay): sidecars are written in full and download succeeds.
             {

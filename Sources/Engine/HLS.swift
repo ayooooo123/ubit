@@ -55,7 +55,17 @@ public enum HLSEngine {
 
     private static func resolve(_ rel: String, base: URL) -> String {
         if rel.hasPrefix("http://") || rel.hasPrefix("https://") { return rel }
-        return URL(string: rel, relativeTo: base)?.absoluteURL.absoluteString ?? rel
+        guard let resolved = URL(string: rel, relativeTo: base)?.absoluteURL else { return rel }
+        // Tokenized CDNs (e.g. signed HLS) put the auth token in the playlist's query
+        // while listing segment/init/key URIs without it; the server requires the same
+        // query on every request. Inherit it when the reference carries no query of its own.
+        if var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false),
+           (comps.query ?? "").isEmpty,
+           let baseQuery = URLComponents(url: base, resolvingAgainstBaseURL: false)?.query, !baseQuery.isEmpty {
+            comps.query = baseQuery
+            if let withQuery = comps.url { return withQuery.absoluteString }
+        }
+        return resolved.absoluteString
     }
 
     private static func parseByteRange(_ s: String, prevEnd: inout Int64) -> ByteRange? {
@@ -428,6 +438,10 @@ public enum HLSEngine {
                             let key = try await keyStore.get(kurl, client: client, headers: headers)
                             raw = try decryptAES128(data: raw, key: key, iv: seg.iv, sequence: seg.mediaSequence)
                         }
+                        // Some relays prepend a tiny 1x1 PNG to every TS
+                        // segment (ad beacon obfuscation). Strip the wrapper
+                        // so the muxer sees the 0x47 sync byte.
+                        raw = stripPNGPrefix(raw)
                         try raw.write(to: segFile, options: .atomic)
                         let (_, est, frac) = await tracker.add(bytes: Int64(raw.count))
                         let cur = await tracker.currentBytes()
@@ -519,6 +533,7 @@ public enum HLSEngine {
                     }
                     d = try decryptAES128(data: d, key: key, iv: seg.iv, sequence: seg.mediaSequence)
                 }
+                d = stripPNGPrefix(d)
                 if !wroteInit && recordedBytes == 0 && d.first != 0x47 {
                     isFMP4 = true
                 }
@@ -539,5 +554,18 @@ public enum HLSEngine {
         }
         try FileManager.default.moveItem(at: partOut, to: destination)
         return (isFMP4, recordedSec)
+    }
+
+    /// Strips a leading PNG wrapper (some relays prepend a 1x1 PNG to every TS
+    /// segment as an ad beacon). Only strips when the TS sync byte follows the
+    /// IEND CRC, so a real PNG response stays intact.
+    static func stripPNGPrefix(_ data: Data) -> Data {
+        guard data.count > 8,
+              data[0] == 0x89, data[1] == 0x50, data[2] == 0x4E, data[3] == 0x47
+        else { return data }
+        let iend = data.range(of: Data("IEND".utf8))
+        guard let r = iend, r.upperBound + 4 < data.count, data[r.upperBound + 4] == 0x47
+        else { return data }
+        return data.subdata(in: (r.upperBound + 4)..<data.count)
     }
 }

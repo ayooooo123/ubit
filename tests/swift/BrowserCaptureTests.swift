@@ -313,7 +313,20 @@ struct BrowserCaptureTests {
         )
         let fallbackOpts = fallbackItem.makeDownloadOptions(settings: settings, livePageTitle: "Player", userAgent: nil)
         expect(fallbackOpts.referer == "https://site.example.org/watch/2", "empty frameURL must fall back to pageURL")
-        expect(fallbackOpts.extraHeaders["Origin"] == nil, "null frameOrigin must not set Origin header")
+        // frameOrigin "null" derives Origin from frameURL when present; empty
+        // frameURL (as here) leaves no Origin header.
+        expect(fallbackOpts.extraHeaders["Origin"] == nil, "null frameOrigin with empty frameURL must not set Origin header")
+        let derivedItem = SniffedMediaItem(
+            url: "https://cdn.example.net/direct.mp4",
+            kind: "MP4",
+            title: "My Clip",
+            pageURL: "https://site.example.org/watch/2",
+            frameURL: "https://embed.example.net/player/9",
+            frameOrigin: "null",
+            contentType: nil
+        )
+        let derivedOpts = derivedItem.makeDownloadOptions(settings: settings, livePageTitle: "Player", userAgent: nil)
+        expect(derivedOpts.extraHeaders["Origin"] == "https://embed.example.net", "null frameOrigin must derive Origin from frameURL host")
         expect(fallbackOpts.customTitle == "My Clip", "generic live title must not overwrite specific item title")
         expect(fallbackOpts.userAgent == HTTPClient.defaultBrowserUA, "nil UA must fall back to defaultBrowserUA")
 
@@ -363,6 +376,21 @@ struct BrowserCaptureTests {
         model.updatePageTitle("Feature Film (2026)")
         expect(model.pageTitle == "Feature Film (2026)", "model.pageTitle should update")
         expect(model.detectedMedia[0].title == "Feature Film (2026)", "generic Player title on detected item should update live")
+        // Recapture selection: hls.js posts master first, then rendition playlists
+        // within milliseconds. Newest-first list must yield the OLDEST new item
+        // (the master), not a video-only or audio-only rendition.
+        let recapModel = BrowserModel()
+        let oldMaster = "https://old-host.example.net/video123/master.m3u8?token=expired"
+        recapModel.addDetected(url: oldMaster, kind: "HLS", frameURL: "https://embed.example.net/f/9", frameOrigin: nil, contentType: nil)
+        let known = Set(recapModel.detectedMedia.map(\.url))
+        recapModel.addDetected(url: "https://new-host.example.net/video123/master.m3u8?token=newtok", kind: "HLS", frameURL: "https://embed.example.net/f/9", frameOrigin: nil, contentType: nil)
+        recapModel.addDetected(url: "https://new-host.example.net/video123/1080p.m3u8?token=newtok", kind: "HLS", frameURL: "https://embed.example.net/f/9", frameOrigin: nil, contentType: nil)
+        recapModel.addDetected(url: "https://new-host.example.net/video123/audio.m3u8?token=newtok", kind: "HLS", frameURL: "https://embed.example.net/f/9", frameOrigin: nil, contentType: nil)
+        let picked = BrowserWindowController.pickFreshMedia(in: recapModel.detectedMedia, knownURLs: known, kind: "HLS", previousURL: oldMaster)
+        expect(picked?.url == "https://new-host.example.net/video123/master.m3u8?token=newtok", "recapture must pick the fresh master playlist, not a rendition: got \(picked?.url ?? "nil")")
+        // Without a previous URL the oldest new item still wins.
+        let pickedNoPrev = BrowserWindowController.pickFreshMedia(in: recapModel.detectedMedia, knownURLs: known, kind: "HLS", previousURL: nil)
+        expect(pickedNoPrev?.url == "https://new-host.example.net/video123/master.m3u8?token=newtok", "without previous URL the oldest fresh item (master) must be picked")
         print("PASS [BrowserModel detection & live title]")
     }
 
@@ -379,6 +407,7 @@ struct BrowserCaptureTests {
             var __routePosts = [];
             var __intervals = [];
             function setInterval(fn, ms) { __intervals.push(fn); return __intervals.length; }
+            function setTimeout(fn, ms) { __intervals.push(fn); return __intervals.length; }
             function TextDecoder() {}
             TextDecoder.prototype.decode = function(arr) {
               var s = '';
@@ -506,6 +535,14 @@ struct BrowserCaptureTests {
             """
             ctx.evaluateScript(routeDrive)
             expect(jsErrors.isEmpty, "snifferJS driver must have zero JS exceptions: \(jsErrors)")
+            let installed = ctx.evaluateScript("window.__ubitSnifferInstalled === true").toBool()
+            expect(installed == true, "snifferJS must set window.__ubitSnifferInstalled guard")
+            let intervalCount = Int(ctx.evaluateScript("__intervals.length").toNumber() ?? 0)
+            expect(intervalCount >= 3, "snifferJS must schedule media-element scan, playback nudge, and perf-entry scan intervals; got \(intervalCount)")
+            let intervalsBefore = Int(ctx.evaluateScript("__intervals.length").toNumber() ?? 0)
+            ctx.evaluateScript(BrowserSnifferScript.snifferJS)
+            let intervalsAfter = Int(ctx.evaluateScript("__intervals.length").toNumber() ?? 0)
+            expect(intervalsBefore == intervalsAfter, "second snifferJS evaluation must not re-install intervals via __ubitSnifferInstalled guard")
 
             let media = (ctx.objectForKeyedSubscript("__mediaPosts")?.toArray() as? [[String: Any]]) ?? []
             let routes = (ctx.objectForKeyedSubscript("__routePosts")?.toArray() as? [String]) ?? []
@@ -594,6 +631,24 @@ struct BrowserCaptureTests {
                         return .init(status: 200, contentType: "text/plain", body: body)
                     }
                     return .init(status: 403, contentType: "text/plain", body: "Missing session cookie")
+                case let p where p.hasPrefix("/token-playlist"):
+                    let body = """
+                    #EXTM3U
+                    #EXT-X-VERSION:3
+                    #EXT-X-TARGETDURATION:4
+                    #EXT-X-MAP:URI="/token-init.mp4"
+                    #EXTINF:4.0,
+                    /token-seg/0.mp4
+                    #EXT-X-ENDLIST
+                    """
+                    return .init(status: 200, contentType: "text/plain", body: body)
+                case let p where p.hasPrefix("/token-seg/") || p.hasPrefix("/token-init.mp4"):
+                    // Segments are listed without the token query; the server
+                    // requires the playlist's query on every request.
+                    if p.contains("token=secret123") {
+                        return .init(status: 200, contentType: "video/mp4", body: "SEGDATA")
+                    }
+                    return .init(status: 403, contentType: "text/plain", body: "Missing token")
                 default:
                     return .init(status: 404, contentType: "text/plain", body: "Not Found")
                 }
@@ -686,6 +741,24 @@ struct BrowserCaptureTests {
             expect(false, "expected HTTP 403 without cookie session; got \(error)")
         }
 
+        // 6. Tokenized HLS: playlist carries ?token=, segment/init URIs don't;
+        //    the query must be inherited onto every resolved media URL.
+        do {
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("ubit-token-hls-\(UUID().uuidString).mp4")
+            defer { try? FileManager.default.removeItem(at: dest) }
+            let (_, _) = try await HLSEngine.downloadStream(
+                client: client,
+                playlistURL: "\(base)/token-playlist?token=secret123",
+                destination: dest,
+                headers: nil,
+                connections: 2
+            )
+            let segReqs = server.requests().filter { $0.path.hasPrefix("/token-seg/") || $0.path.hasPrefix("/token-init.mp4") }
+            expect(segReqs.count >= 2, "init + segment must have been requested; got \(segReqs.count)")
+            expect(segReqs.allSatisfy { $0.path.contains("token=secret123") }, "playlist query must be inherited onto segment/init URLs; got \(segReqs.map(\.path))")
+        } catch {
+            expect(false, "tokenized HLS download failed: \(error)")
+        }
         print("PASS [Loopback extensionless HLS/DASH, cookie redirects & 403 browser refresh]")
     }
 }

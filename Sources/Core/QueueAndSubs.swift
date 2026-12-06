@@ -195,6 +195,11 @@ public final class QueueManager {
     private var liveStopFlags: [String: Bool] = [:]
     private var customOptionsByID: [String: DownloadRequestOptions] = [:]
     private var preExtractedByID: [String: MediaInfo] = [:]
+    /// UI hook: re-opens a source page in the built-in browser, waits for a fresh
+    /// sniffed manifest of the requested kind, and returns its URL (nil on timeout).
+    /// Registered by the app at launch; keeps Core free of WebKit dependencies.
+    public var recaptureProvider: (@MainActor (_ pageURL: String, _ kind: String) async -> String?)?
+    private var recaptureAttempts: [String: Int] = [:]
     private var sleepAssertionID: IOPMAssertionID = 0
     private var hasSleepAssertion = false
 
@@ -282,6 +287,7 @@ public final class QueueManager {
     public func cancelAndRemove(id: String, moveFileToTrash: Bool = false) {
         runningTasks[id]?.cancel()
         runningTasks.removeValue(forKey: id)
+        recaptureAttempts.removeValue(forKey: id)
         customOptionsByID.removeValue(forKey: id)
         preExtractedByID.removeValue(forKey: id)
         if let item = items.first(where: { $0.id == id }), moveFileToTrash, let p = item.path {
@@ -369,6 +375,21 @@ public final class QueueManager {
             } catch is CancellationError {
                 // Handled by pause/cancel
             } catch {
+                let isExpiredBrowserStream = (error as? HTTPError).map {
+                    if case .expiredBrowserStream = $0 { return true } else { return false }
+                } ?? false
+                if isExpiredBrowserStream, opts.capturedFromBrowser,
+                   let pageURL = items.first(where: { $0.id == id })?.pageURL ?? opts.sourcePageURL {
+                    let recaptured = await self.autoRecapture(id: id, pageURL: pageURL, previousURL: url)
+                    if recaptured {
+                        await MainActor.run {
+                            self.runningTasks.removeValue(forKey: id)
+                            self.liveStopFlags.removeValue(forKey: id)
+                            self.pump()
+                        }
+                        return
+                    }
+                }
                 await MainActor.run {
                     self.preExtractedByID.removeValue(forKey: id)
                     if let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].state != .paused {
@@ -387,6 +408,31 @@ public final class QueueManager {
             }
         }
         runningTasks[id] = task
+    }
+
+
+    /// Replays the source page in the built-in browser (the user-verification step
+    /// re-solves automatically), then swaps in the fresh manifest URL. Downloaded
+    /// segments in the item's `.segs` work dir are kept, so the transfer resumes
+    /// from the last completed segment instead of restarting. Max 2 attempts.
+    private func autoRecapture(id: String, pageURL: String, previousURL: String) async -> Bool {
+        guard let provider = await MainActor.run(body: { self.recaptureProvider }) else { return false }
+        let attempts = recaptureAttempts[id] ?? 0
+        guard attempts < 2 else { return false }
+        recaptureAttempts[id] = attempts + 1
+        let kind = previousURL.lowercased().contains(".mpd") ? "DASH" : "HLS"
+        guard let freshURL = await provider(pageURL, kind), freshURL != previousURL else { return false }
+        await MainActor.run {
+            guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+            self.items[i].url = freshURL
+            self.items[i].state = .queued
+            self.items[i].error = nil
+            // Keep customOptionsByID: headers (Origin/Referer/UA) still apply.
+            self.preExtractedByID.removeValue(forKey: id)
+            LibraryStore.shared.upsert(self.items[i])
+            self.notifyChanged()
+        }
+        return true
     }
 
     private func handleEvent(id: String, event: DownloadEventPayload, settings: Settings) {
@@ -426,6 +472,7 @@ public final class QueueManager {
             items[idx].etaSeconds = nil
             items[idx].stage = nil
             items[idx].finishedAt = Date()
+            recaptureAttempts.removeValue(forKey: id)
             customOptionsByID.removeValue(forKey: id)
             preExtractedByID.removeValue(forKey: id)
             LibraryStore.shared.upsert(items[idx])

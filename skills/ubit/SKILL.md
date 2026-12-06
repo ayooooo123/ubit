@@ -25,6 +25,10 @@ Run `ubit --llms` at any time to print the installed binary's exact CLI and NDJS
 ubit info --json "<url>"
 ```
 
+For embed/tokenized streams, add `--referer`, `--user-agent`, or `--header "Origin: ..."` (same semantics as `ubit get`).
+
+For pages that hide streams inside embedded players, use `ubit capture --json "<embed page url>"` to open the page in a windowed browser and print the manifest URL plus the required Referer/Origin/User-Agent headers; the stream token is bound to the capturing machine's egress address, so fetch on this host and relay to other devices. Add `--vm` (or `UBIT_VM_AGENT=http://127.0.0.1:8931`) to load the page inside an isolated VM capture agent instead, and fetch through the VM's SOCKS5 (`--proxy socks5://127.0.0.1:1080`) to keep untrusted contact off the host.
+
 - Check `isDRM` (`true` means Widevine/FairPlay encrypted — report immediately rather than retrying).
 - Check `entries` (non-empty for playlists, channels, sets, or `ytsearch:<query>` searches).
 - For Substack, a publication URL lists its free video and audio posts as `entries`, and uBit refuses subscriber-only posts. uBit waits about 1 s between Substack requests, so a large publication takes a while to list.

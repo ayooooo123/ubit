@@ -1200,6 +1200,15 @@ public final class UBitAppDelegate: NSObject, NSApplicationDelegate {
             setupStatusItem()
         }
 
+        // Auto-refresh browser-captured streams whose links expired: replay the
+        // source page and re-capture the manifest — inside the isolated VM when
+        // UBIT_VM_AGENT is set, otherwise in the built-in browser.
+        QueueManager.shared.recaptureProvider = { pageURL, kind in
+            if ProcessInfo.processInfo.environment["UBIT_VM_AGENT"] != nil {
+                return await VMCaptureAgent.recapture(pageURL: pageURL, kind: kind)
+            }
+            return await BrowserWindowController.shared.recapture(pageURL: pageURL, kind: kind)
+        }
         // Start local UNIX domain socket server for `ubit open` & `ubit browse`
         LocalIPC.startServer { [weak self] msg in
             Task { @MainActor [weak self] in

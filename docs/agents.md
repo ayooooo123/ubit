@@ -54,6 +54,26 @@ Inspect available qualities, codecs, byte sizes, durations, chapters, playlist i
 ubit info --json "$URL"
 ```
 
+Optional request-shaping flags apply to both `info` and `formats`:
+
+```sh
+ubit info --json --referer "$EMBED_FRAME_URL" --header "Origin: https://embed.example.net" "$MANIFEST_URL"
+ubit formats --user-agent "$UA" "$URL"
+```
+
+### Pattern E: Hands-off Manifest Capture from Embed Pages (`ubit capture`)
+For pages that hide their stream behind an embedded player, `ubit capture` opens the page in a real (windowed) WebKit browser, starts playback automatically, and prints the manifest with the exact request headers a headless consumer needs:
+
+```sh
+ubit capture --json --timeout 240 "https://example-embed.site/movie/tt1234567"
+```
+
+The JSON object contains `url` (manifest), `kind` (`HLS`/`DASH`/`MP4`), `title`, `referer`, `headers` (including `Origin`), `cookieSource`, `userAgent`, and `ipFamily`. Fetch the manifest and every segment request with these headers. Windowed capture is macOS only — the capture window must be visible.
+
+**VM capture (`--vm`):** pass `--vm` (or set `UBIT_VM_AGENT=http://127.0.0.1:8931`) to load the page inside an isolated VM capture agent instead of a local window. The host receives only the capture JSON; the untrusted page never touches the host browser. The same `UBIT_VM_AGENT` setting makes the app's auto-recapture for expired browser-captured streams use the VM agent. Sites that gate playback behind an interactive user-verification step may still need windowed macOS capture, where the step re-solves automatically. To keep untrusted fetches off the host, download with `--proxy socks5://127.0.0.1:1080` (the VM's SOCKS5 egress).
+
+**Origin requirement:** these CDNs validate the `Origin` header (the player frame's origin, supplied in the capture JSON), not `Referer` or `User-Agent`; a fetch that omits `Origin` fails with 403 even when everything else matches. **Measured IP binding:** the stream token is minted for the capturing machine's egress address, so other devices (phones, cast receivers) must relay through the capturing host (or its VM SOCKS5) rather than fetch the stream directly; fetch through the same egress and stream the bytes to the consumer.
+
 Top-level JSON fields returned by `ubit info --json`:
 
 | Field | Type | Description |

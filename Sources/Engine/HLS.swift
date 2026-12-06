@@ -533,6 +533,7 @@ public enum HLSEngine {
                     }
                     d = try decryptAES128(data: d, key: key, iv: seg.iv, sequence: seg.mediaSequence)
                 }
+                d = stripPNGPrefix(d)
                 if !wroteInit && recordedBytes == 0 && d.first != 0x47 {
                     isFMP4 = true
                 }
@@ -555,15 +556,16 @@ public enum HLSEngine {
         return (isFMP4, recordedSec)
     }
 
-/// Strips a leading PNG wrapper (some relays prepend a 1x1 PNG to every TS
-/// segment as an ad beacon). Returns the data unchanged when no PNG magic or
-/// no IEND chunk is found.
-    private static func stripPNGPrefix(_ data: Data) -> Data {
-    guard data.count > 8,
-          data[0] == 0x89, data[1] == 0x50, data[2] == 0x4E, data[3] == 0x47
-    else { return data }
-    let iend = data.range(of: Data("IEND".utf8))
-    guard let r = iend, r.upperBound + 4 <= data.count else { return data }
-    return data.subdata(in: (r.upperBound + 4)..<data.count)
-}
+    /// Strips a leading PNG wrapper (some relays prepend a 1x1 PNG to every TS
+    /// segment as an ad beacon). Only strips when the TS sync byte follows the
+    /// IEND CRC, so a real PNG response stays intact.
+    static func stripPNGPrefix(_ data: Data) -> Data {
+        guard data.count > 8,
+              data[0] == 0x89, data[1] == 0x50, data[2] == 0x4E, data[3] == 0x47
+        else { return data }
+        let iend = data.range(of: Data("IEND".utf8))
+        guard let r = iend, r.upperBound + 4 < data.count, data[r.upperBound + 4] == 0x47
+        else { return data }
+        return data.subdata(in: (r.upperBound + 4)..<data.count)
+    }
 }

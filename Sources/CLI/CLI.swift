@@ -53,6 +53,13 @@ public enum CLIRunner {
         return !args.isEmpty
     }
 
+    /// True for commands that need a running application loop (`capture`
+    /// opens a WebKit window). main.swift uses this to pick its wait strategy.
+    public static func needsAppRunLoop(arguments: [String]) -> Bool {
+        let args = Array(arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
+        return args.first == "capture"
+    }
+
     public static func run(arguments: [String]) async -> Int32 {
         let rawArgs = Array(arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
         guard let first = rawArgs.first else { return 0 }
@@ -71,6 +78,8 @@ public enum CLIRunner {
             return 0
         case "get":
             return await runGet(Array(rawArgs.dropFirst()))
+        case "capture":
+            return await runCapture(Array(rawArgs.dropFirst()))
         case "info":
             return await runInfo(Array(rawArgs.dropFirst()), formatsOnly: false)
         case "formats":
@@ -777,6 +786,127 @@ public enum CLIRunner {
         return 0
     }
 
+    // MARK: - `ubit capture`
+
+    /// `ubit capture <page-url> [--timeout 240] [--json] [--vm]`:
+    /// opens the page in a real (windowed) WebKit browser, waits for the
+    /// player to load, and prints the captured manifest with the exact request
+    /// headers a headless consumer needs to fetch it. `--json` emits one
+    /// machine-readable object. `--vm` (or `UBIT_VM_AGENT=<url>`) delegates
+    /// the page load to an isolated VM capture agent instead of a local window.
+    /// The stream token is bound to the capturing machine's egress address, so
+    /// other devices must relay through this host.
+    private static func runCapture(_ args: [String]) async -> Int32 {
+        var jsonMode = false
+        var vmMode = false
+        var timeout: TimeInterval = 240
+        var targetURL: String?
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if a == "--json" { jsonMode = true }
+            else if a == "--vm" { vmMode = true }
+            else if a == "--timeout", i + 1 < args.count, let t = TimeInterval(args[i + 1]) { timeout = t; i += 1 }
+            else if !a.hasPrefix("-") && targetURL == nil { targetURL = a }
+            i += 1
+        }
+        guard let url = targetURL else {
+            fputs("Usage: ubit capture <page-url> [--timeout seconds] [--json] [--vm]\n", stderr)
+            return 2
+        }
+
+        let item: SniffedMediaItem?
+        if vmMode || ProcessInfo.processInfo.environment["UBIT_VM_AGENT"] != nil {
+            item = await Self.vmCapture(pageURL: url, timeout: timeout)
+        } else {
+            // main.swift runs the application loop for `capture`; the capture
+            // window and its sniffer live on the main actor.
+            item = await BrowserWindowController.shared.captureOnce(pageURL: url, timeout: timeout)
+        }
+        guard let item else {
+            fputs(jsonMode ? "{\"ok\":false,\"error\":\"capture timeout or no media found\"}\n"
+                           : "error: capture timed out or found no media (try --timeout 300)\n", stderr)
+            return 1
+        }
+        let opts = item.makeDownloadOptions(settings: Settings.load(), livePageTitle: nil, userAgent: nil)
+        if jsonMode {
+            struct CaptureOut: Codable {
+                var ok: Bool
+                var url: String
+                var kind: String
+                var title: String
+                var referer: String
+                var headers: [String: String]
+                var cookieSource: String
+                var userAgent: String
+                var ipFamily: String
+            }
+            let out = CaptureOut(
+                ok: true,
+                url: item.url,
+                kind: item.kind,
+                title: item.title,
+                referer: opts.referer ?? "",
+                headers: opts.extraHeaders,
+                cookieSource: opts.cookieSource ?? "builtin",
+                userAgent: opts.userAgent ?? "",
+                ipFamily: Self.localAddressFamily()
+            )
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(out), let s = String(data: data, encoding: .utf8) {
+                print(s)
+            }
+        } else {
+            print("url: \(item.url)")
+            print("kind: \(item.kind)")
+            print("title: \(item.title)")
+            print("referer: \(opts.referer)")
+            for (k, v) in opts.extraHeaders.sorted(by: { $0.key < $1.key }) {
+                print("header: \(k): \(v)")
+            }
+            print("user-agent: \(opts.userAgent)")
+            print("cookies: \(opts.cookieSource ?? "builtin")")
+            print("ip-family: \(Self.localAddressFamily())")
+        }
+        return 0
+    }
+
+    /// One-shot capture through an isolated VM capture agent: the page loads
+    /// inside the VM (see `VMCaptureAgent`); this host only receives JSON.
+    private static func vmCapture(pageURL: String, timeout: TimeInterval) async -> SniffedMediaItem? {
+        await VMCaptureAgent.capture(pageURL: pageURL, timeout: timeout)
+    }
+
+    /// The egress IP family this machine would use for an outbound connection
+    /// ("ipv6" or "ipv4"): connect a UDP socket to a public address and read
+    /// the local address it binds.
+    private static func localAddressFamily() -> String {
+        let fd = socket(AF_INET6, SOCK_DGRAM, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = 53
+        var dns = in6_addr()
+        // 2606:4780::2001 (public DNS anycast address)
+        dns.__u6_addr.__u6_addr8 = (0x26, 0x06, 0x47, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0x01, 0x48, 0x60)
+        addr.sin6_addr = dns
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+            }
+        }
+        if connected {
+            var local = sockaddr_in6()
+            var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            if withUnsafeMutablePointer(to: &local, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) == 0 } }) {
+                return "ipv6"
+            }
+        }
+        return "ipv4"
+    }
+
     private static func runOpenOrBrowse(action: String, args: [String]) -> Int32 {
         let urls = args.filter { !$0.hasPrefix("-") }
         let msg = LocalIPC.Message(action: action, urls: urls)
@@ -814,7 +944,7 @@ public enum CLIRunner {
           ubit get <url>... [flags]     Download media (see `ubit get --help`)
           ubit info <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]   Title, formats, subtitles, playlist items
           ubit formats <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]   List all stream formats for `-f`
-          ubit list [--json]            Downloads across the app and CLI
+          ubit capture <page-url> [--timeout s] [--json] [--vm]   Capture a manifest from an embed page (windowed browser, or an isolated VM agent with --vm) and print it with the request headers a headless consumer needs
           ubit subs [add|remove|check]  Subscribe to channels and playlists
           ubit settings [name [value]]  View or modify shared app/CLI settings
           ubit sites [--json]           List all \(ExtractorRegistry.supportedSiteNames.count) built-in site extractors
@@ -881,7 +1011,7 @@ public enum CLIRunner {
         - `ubit get <url>... [flags]` — Download video/audio. Prefer `--json` (NDJSON events on stdout) or `--quiet` (prints only final saved file path(s), one per line).
         - `ubit info <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]` — Probe metadata (`id`, `title`, `site`, `author`, `duration`, `isLive`, `isDRM`, `formats`, `subtitles`, `chapters`, `entries`) without downloading.
         - `ubit formats <url> [--json] [--referer URL] [--user-agent UA] [--header "K: V"]` — Return JSON array of `MediaFormat` objects (`id`, `ext`, `proto`, `vcodec`, `acodec`, `width`, `height`, `fps`, `bitrate`, `filesize`). For streams captured from embed player pages, pass `--referer` (the player frame URL) and/or `--header "Origin: <player frame origin>"` as supplied by the sniffer.
-        - `ubit list --json` — Return JSON array of library/queue items (`id`, `url`, `title`, `state`, `path`, `downloadedBytes`, `totalBytes`).
+        - `ubit capture <page-url> [--timeout seconds] [--json] [--vm]` — Open the page in a real windowed WebKit browser (or, with `--vm` / `UBIT_VM_AGENT=http://127.0.0.1:8931`, inside an isolated VM capture agent), wait for the player to load, and print the captured manifest (`url`, `kind`, `title`, `referer`, `headers` incl. `Origin`, `cookieSource`, `userAgent`, `ipFamily`) so a headless consumer can fetch the stream itself. Windowed mode is macOS only; the stream token is bound to the capturing machine's egress address, so other devices must relay through this host.
         - `ubit subs [list|add <url>|remove <n>|check] [--json] [--quiet]` — Manage channel/playlist subscriptions.
         - `ubit settings [key [value]] [--json]` — Read or mutate persistent settings (`\(AppPaths.settingsFile.path)`).
         - `ubit sites --json` — Return JSON array of \(ExtractorRegistry.supportedSiteNames.count) built-in site extractors.

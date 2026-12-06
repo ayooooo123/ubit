@@ -86,6 +86,68 @@ public struct SniffedMediaItem: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Capture/recapture through an isolated VM agent (`UBIT_VM_AGENT`, default
+/// `http://127.0.0.1:8931`). The untrusted page loads inside the VM; this
+/// host only receives JSON and maps it to `SniffedMediaItem`s, so the same
+/// download-options pipeline (Origin header, referer, title) applies as for
+/// local capture. Used by `ubit capture --vm` and, when `UBIT_VM_AGENT` is
+/// set, by the app's auto-recapture for expired browser-captured streams.
+public enum VMCaptureAgent {
+    public struct AgentResponse: Codable {
+        public var ok: Bool
+        public var items: [AgentItem]
+        public struct AgentItem: Codable {
+            public var url: String
+            public var kind: String
+            public var title: String?
+            public var pageURL: String?
+            public var frameURL: String?
+            public var frameOrigin: String?
+            public var contentType: String?
+        }
+    }
+
+    public static var endpoint: String {
+        let base = ProcessInfo.processInfo.environment["UBIT_VM_AGENT"]
+            ?? "http://127.0.0.1:8931"
+        return base.hasSuffix("/capture") ? base : base + "/capture"
+    }
+
+    /// One-shot capture of `pageURL` inside the VM. Prefers the first HLS
+    /// master; falls back to the first item.
+    public static func capture(pageURL: String, timeout: TimeInterval) async -> SniffedMediaItem? {
+        guard let reqURL = URL(string: endpoint) else { return nil }
+        var req = URLRequest(url: reqURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout + 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = ["url": pageURL, "timeout": timeout]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(AgentResponse.self, from: data)
+        else { return nil }
+        let mapped = decoded.items.map {
+            SniffedMediaItem(
+                url: $0.url,
+                kind: $0.kind,
+                title: $0.title ?? "",
+                pageURL: $0.pageURL ?? pageURL,
+                frameURL: $0.frameURL ?? "",
+                frameOrigin: $0.frameOrigin,
+                contentType: $0.contentType
+            )
+        }
+        return mapped.first(where: { $0.kind == "HLS" }) ?? mapped.first
+    }
+
+    /// Recapture provider shape for `QueueManager.recaptureProvider`: returns a
+    /// fresh manifest URL of `kind` for `pageURL`, or nil.
+    public static func recapture(pageURL: String, kind: String) async -> String? {
+        await capture(pageURL: pageURL, timeout: 240)?.url
+    }
+}
+
 @MainActor
 public final class BrowserModel: ObservableObject {
     @Published public var addressText: String = "https://www.youtube.com"
@@ -800,6 +862,37 @@ public final class BrowserWindowController {
                 ) {
                     return settled.url
                 }
+            }
+        }
+        return nil
+    }
+
+    /// One-shot capture for headless consumers: opens `pageURL` in the
+    /// built-in browser window and waits (up to `timeout` seconds) for the
+    /// first sniffed manifest. Returns the item (URL, kind, frame info) or nil.
+    public func captureOnce(pageURL: String, timeout: TimeInterval) async -> SniffedMediaItem? {
+        model.detectedMedia.removeAll()
+        show(url: nil)
+        // The SwiftUI hierarchy creates the WKWebView asynchronously; navigate
+        // only once it exists so the initial load is not dropped.
+        let setupDeadline = Date().addingTimeInterval(15)
+        while model.webView == nil && Date() < setupDeadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        model.navigate(to: pageURL)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if !model.detectedMedia.isEmpty {
+                // Let the master/rendition burst settle, then pick the oldest
+                // item (the master playlist for HLS players).
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if let settled = Self.pickFreshMedia(
+                    in: model.detectedMedia, knownURLs: [], kind: "HLS", previousURL: nil
+                ) {
+                    return settled
+                }
+                if let first = model.detectedMedia.last { return first }
             }
         }
         return nil

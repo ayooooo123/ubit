@@ -438,6 +438,10 @@ public enum HLSEngine {
                             let key = try await keyStore.get(kurl, client: client, headers: headers)
                             raw = try decryptAES128(data: raw, key: key, iv: seg.iv, sequence: seg.mediaSequence)
                         }
+                        // Some relays prepend a tiny 1x1 PNG to every TS
+                        // segment (ad beacon obfuscation). Strip the wrapper
+                        // so the muxer sees the 0x47 sync byte.
+                        raw = stripPNGPrefix(raw)
                         try raw.write(to: segFile, options: .atomic)
                         let (_, est, frac) = await tracker.add(bytes: Int64(raw.count))
                         let cur = await tracker.currentBytes()
@@ -550,4 +554,16 @@ public enum HLSEngine {
         try FileManager.default.moveItem(at: partOut, to: destination)
         return (isFMP4, recordedSec)
     }
+
+/// Strips a leading PNG wrapper (some relays prepend a 1x1 PNG to every TS
+/// segment as an ad beacon). Returns the data unchanged when no PNG magic or
+/// no IEND chunk is found.
+    private static func stripPNGPrefix(_ data: Data) -> Data {
+    guard data.count > 8,
+          data[0] == 0x89, data[1] == 0x50, data[2] == 0x4E, data[3] == 0x47
+    else { return data }
+    let iend = data.range(of: Data("IEND".utf8))
+    guard let r = iend, r.upperBound + 4 <= data.count else { return data }
+    return data.subdata(in: (r.upperBound + 4)..<data.count)
+}
 }

@@ -326,10 +326,20 @@ public enum DASHEngine {
             init(_ n: Int) { self.n = n }
             func next() -> Int? { guard i < n else { return nil }; defer { i += 1 }; return i }
         }
+        /// Indices that returned 404. Valid only as a contiguous tail with no
+        /// later segment present; a mid-track 404 (e.g. rate limiting) must
+        /// fail the download instead of silently truncating it.
+        actor MissingTail {
+            var first = Int.max
+            func record(_ idx: Int) {
+                first = min(first, idx)
+            }
+        }
 
         let segs = rep.segmentURLs
         let prog = SegProgress(segs.count)
         let cur = Cursor(segs.count)
+        let missing = MissingTail()
         let workers = max(1, min(16, connections))
 
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -344,7 +354,17 @@ public enum DASHEngine {
                             onProgress?(b, est, frac)
                             continue
                         }
-                        let (d, _) = try await client.fetchData(url: segs[idx], headers: headers)
+                        let d: Data
+                        do {
+                            (d, _) = try await client.fetchData(url: segs[idx], headers: headers)
+                        } catch let HTTPError.status(code, _) where code == 404 {
+                            // Some providers end a representation earlier than
+                            // mediaPresentationDuration implies (e.g. audio
+                            // shorter than video). Record the index; only a
+                            // contiguous tail is tolerated after waitForAll.
+                            await missing.record(idx)
+                            continue
+                        }
                         try d.write(to: f, options: .atomic)
                         let (b, est, frac) = await prog.record(Int64(d.count))
                         onProgress?(b, est, frac)
@@ -353,13 +373,30 @@ public enum DASHEngine {
             }
             try await group.waitForAll()
         }
-
+        let missingFirst = await missing.first
+        if missingFirst < segs.count {
+            // A 404 is only the track's end when no later segment exists;
+            // otherwise it was a mid-track failure that must surface.
+            let hasLater = (missingFirst + 1..<segs.count).contains { idx in
+                let f = workDir.appendingPathComponent(String(format: "%06d.m4s", idx))
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: f.path),
+                   let sz = attrs[.size] as? Int64, sz > 0 { return true }
+                return false
+            }
+            if hasLater {
+                throw HTTPError.status(404, segs[missingFirst])
+            }
+        }
         let partOut = destination.appendingPathExtension("part")
         FileManager.default.createFile(atPath: partOut.path, contents: nil)
         let fh = try FileHandle(forWritingTo: partOut)
         if let initData { try fh.write(contentsOf: initData) }
         for idx in 0..<segs.count {
             let f = workDir.appendingPathComponent(String(format: "%06d.m4s", idx))
+            guard FileManager.default.fileExists(atPath: f.path) else {
+                // Track ended earlier than the MPD implied; stop at the gap.
+                break
+            }
             try fh.write(contentsOf: try Data(contentsOf: f))
         }
         try fh.close()

@@ -16,6 +16,25 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile macOS uBit.app and CLI
         run: ./build.sh
+      - name: Run Swift unit tests (DASH tail-404 & PNG-wrapped HLS)
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library -target arm64-apple-macos14.0 -lsqlite3 \
+            Sources/Core/Models.swift \
+            Sources/Core/Cookies.swift \
+            Sources/Engine/HTTPClient.swift \
+            Sources/Engine/DASH.swift \
+            tests/swift/DashTail404Tests.swift \
+            -o "$RUNNER_TEMP/ubit-dash-tail404-tests"
+          "$RUNNER_TEMP/ubit-dash-tail404-tests"
+          swiftc -parse-as-library -target arm64-apple-macos14.0 -lsqlite3 \
+            Sources/Core/Models.swift \
+            Sources/Core/Cookies.swift \
+            Sources/Engine/HTTPClient.swift \
+            Sources/Engine/HLS.swift \
+            tests/swift/PngStripTests.swift \
+            -o "$RUNNER_TEMP/ubit-png-strip-tests"
+          "$RUNNER_TEMP/ubit-png-strip-tests"
       - name: Verify CLI & Agent Contract
         run: |
           ./dist/ubit version

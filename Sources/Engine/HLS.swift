@@ -428,6 +428,7 @@ public enum HLSEngine {
                             let key = try await keyStore.get(kurl, client: client, headers: headers)
                             raw = try decryptAES128(data: raw, key: key, iv: seg.iv, sequence: seg.mediaSequence)
                         }
+                        raw = stripPNGPrefix(raw)
                         try raw.write(to: segFile, options: .atomic)
                         let (_, est, frac) = await tracker.add(bytes: Int64(raw.count))
                         let cur = await tracker.currentBytes()
@@ -438,7 +439,23 @@ public enum HLSEngine {
             try await group.waitForAll()
         }
 
-        // Concatenate init + segments into destination atomically
+        return try assembleSegments(
+            initData: initData,
+            segments: selected,
+            segWorkDir: segWorkDir,
+            destination: destination
+        )
+    }
+
+    /// Concatenates `initData` and downloaded/cached segments from `segWorkDir` into `destination`,
+    /// stripping any PNG wrapper on read so pre-upgrade cached TS segments are neither left wrapped
+    /// nor misclassified as fMP4.
+    static func assembleSegments(
+        initData: Data?,
+        segments: [HLSVals.Segment],
+        segWorkDir: URL,
+        destination: URL
+    ) throws -> (isFMP4: Bool, duration: Double) {
         let partOut = destination.appendingPathExtension("part")
         FileManager.default.createFile(atPath: partOut.path, contents: nil)
         let fh = try FileHandle(forWritingTo: partOut)
@@ -448,10 +465,10 @@ public enum HLSEngine {
             firstBytes = initData.prefix(16)
         }
         var totalDur: Double = 0
-        for pos in 0..<selected.count {
-            totalDur += selected[pos].duration
+        for pos in 0..<segments.count {
+            totalDur += segments[pos].duration
             let segFile = segWorkDir.appendingPathComponent(String(format: "%06d.seg", pos))
-            let d = try Data(contentsOf: segFile)
+            let d = stripPNGPrefix(try Data(contentsOf: segFile))
             if firstBytes.isEmpty { firstBytes = d.prefix(16) }
             try fh.write(contentsOf: d)
         }
@@ -519,6 +536,7 @@ public enum HLSEngine {
                     }
                     d = try decryptAES128(data: d, key: key, iv: seg.iv, sequence: seg.mediaSequence)
                 }
+                d = stripPNGPrefix(d)
                 if !wroteInit && recordedBytes == 0 && d.first != 0x47 {
                     isFMP4 = true
                 }
@@ -539,5 +557,105 @@ public enum HLSEngine {
         }
         try FileManager.default.moveItem(at: partOut, to: destination)
         return (isFMP4, recordedSec)
+    }
+
+    /// Computes IEEE 802.3 CRC-32 (PNG chunk CRC over `type + data`).
+    private static func pngCRC32(_ buf: UnsafeRawBufferPointer, start: Int, length: Int) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for i in start..<(start + length) {
+            crc ^= UInt32(buf[i])
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : (crc >> 1)
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    /// Strips a leading PNG wrapper prepended to an MPEG-TS segment by some HLS relays.
+    /// Validates the full 8-byte PNG signature, walks PNG chunks (`length + type + data + CRC`)
+    /// with strict bounds and CRC-32 checks from a 13-byte `IHDR` through a zero-length `IEND`
+    /// chunk, and verifies the trailing payload consists solely of complete 188-byte MPEG-TS
+    /// packets (`payload.count >= 188 && payload.count % 188 == 0`, `0x47` sync byte at every
+    /// packet boundary). Non-PNG or malformed inputs are returned untouched.
+    static func stripPNGPrefix(_ data: Data) -> Data {
+        let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        let tsPacketSize = 188
+        guard data.count >= pngSignature.count + 12 + tsPacketSize else { return data }
+
+        let payloadOffset: Int? = data.withUnsafeBytes { buf in
+            let count = buf.count
+            for i in 0..<pngSignature.count {
+                if buf[i] != pngSignature[i] { return nil }
+            }
+
+            var offset = pngSignature.count
+            var sawIHDR = false
+            var foundIEND = false
+
+            while offset < count {
+                guard count - offset >= 12 else { return nil }
+
+                let chunkLenU32 = (UInt32(buf[offset]) << 24)
+                    | (UInt32(buf[offset + 1]) << 16)
+                    | (UInt32(buf[offset + 2]) << 8)
+                    | UInt32(buf[offset + 3])
+                // PNG chunk lengths are unsigned 31-bit values (max 2^31 - 1).
+                guard chunkLenU32 <= 0x7FFF_FFFF else { return nil }
+                let chunkLen = Int(chunkLenU32)
+
+                let t0 = buf[offset + 4]
+                let t1 = buf[offset + 5]
+                let t2 = buf[offset + 6]
+                let t3 = buf[offset + 7]
+                func isASCIILetter(_ b: UInt8) -> Bool {
+                    (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+                }
+                guard isASCIILetter(t0), isASCIILetter(t1), isASCIILetter(t2), isASCIILetter(t3) else {
+                    return nil
+                }
+
+                // Bounds-check chunk data + 4-byte CRC without integer overflow.
+                guard chunkLen <= count - offset - 12 else { return nil }
+
+                if !sawIHDR {
+                    // PNG spec requires IHDR (13 bytes) as the first chunk.
+                    guard t0 == 0x49 && t1 == 0x48 && t2 == 0x44 && t3 == 0x52, chunkLen == 13 else {
+                        return nil
+                    }
+                    sawIHDR = true
+                }
+
+                let crcOffset = offset + 8 + chunkLen
+                let storedCRC = (UInt32(buf[crcOffset]) << 24)
+                    | (UInt32(buf[crcOffset + 1]) << 16)
+                    | (UInt32(buf[crcOffset + 2]) << 8)
+                    | UInt32(buf[crcOffset + 3])
+                guard pngCRC32(buf, start: offset + 4, length: 4 + chunkLen) == storedCRC else {
+                    return nil
+                }
+
+                offset += 12 + chunkLen
+
+                if t0 == 0x49 && t1 == 0x45 && t2 == 0x4E && t3 == 0x44 {
+                    guard chunkLen == 0 else { return nil }
+                    foundIEND = true
+                    break
+                }
+            }
+
+            guard foundIEND else { return nil }
+            let payloadLen = count - offset
+            guard payloadLen >= tsPacketSize, payloadLen % tsPacketSize == 0 else { return nil }
+
+            var pos = offset
+            while pos < count {
+                guard buf[pos] == 0x47 else { return nil }
+                pos += tsPacketSize
+            }
+            return offset
+        }
+
+        guard let offset = payloadOffset else { return data }
+        return data.subdata(in: (data.startIndex + offset)..<data.endIndex)
     }
 }

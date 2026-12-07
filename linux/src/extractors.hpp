@@ -1,5 +1,7 @@
 #pragma once
 #include "mux.hpp"
+#include "youtube_session.hpp"
+#include <functional>
 
 namespace ubit {
 
@@ -2203,6 +2205,7 @@ class YouTubeExtractor {
         const char* ua;
         std::map<std::string, std::string> extra;
         bool cookies;
+        int android_sdk = 0;
     };
 
     static std::string extract_vid(const ParsedURL& u) {
@@ -2260,6 +2263,7 @@ private:
         c["gl"] = "US";
         c["userAgent"] = prof.ua;
         if (!visitor_data.empty()) c["visitorData"] = visitor_data;
+        if (prof.android_sdk > 0) c["androidSdkVersion"] = prof.android_sdk;
         for (const auto& [k, v] : prof.extra) c[k] = v;
 
         Json ctx = Json::object(); ctx["client"] = c;
@@ -2505,22 +2509,39 @@ public:
         FetchWatchFn&& fetch_watch,
         CallPlayerFn&& call_player_fn,
         VerifyTailFn&& verify_tail_fn,
-        ExtractHLSFn&& extract_hls_fn
+        ExtractHLSFn&& extract_hls_fn,
+        const std::string& preferred_client = "",
+        std::function<void(const std::string&, const std::string&)> on_chosen = {}
     ) {
-        const Profile profiles[] = {
-            {"VISIONOS", "1.02", "101", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-             {{"deviceMake","Apple"},{"deviceModel","RealityDevice17,1"},{"osName","visionOS"},{"osVersion","26.5.23O471"}}, false},
-            {"IOS", "21.26.4", "5", "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-             {{"deviceMake","Apple"},{"deviceModel","iPhone16,2"},{"osName","iPhone"},{"osVersion","18.3.2.22D82"}}, false},
-            {"TVHTML5", "5.20260707", "7", "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
-             {{"deviceMake","Samsung"},{"deviceModel","UKS9800"},{"osName","Tizen"},{"osVersion","2.4.0"}}, true},
+        const Profile android_profile = {
+            "ANDROID", "20.10.38", "3", "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
+            {{"osName","Android"},{"osVersion","15"}}, false, 35
         };
+        const Profile visionos_profile = {
+            "VISIONOS", "1.02", "101", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+            {{"deviceMake","Apple"},{"deviceModel","RealityDevice17,1"},{"osName","visionOS"},{"osVersion","26.5.23O471"}}, false
+        };
+        const Profile ios_profile = {
+            "IOS", "21.26.4", "5", "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            {{"deviceMake","Apple"},{"deviceModel","iPhone16,2"},{"osName","iPhone"},{"osVersion","18.3.2.22D82"}}, false
+        };
+        const Profile tv_profile = {
+            "TVHTML5", "5.20260707", "7", "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+            {{"deviceMake","Samsung"},{"deviceModel","UKS9800"},{"osName","Tizen"},{"osVersion","2.4.0"}}, true
+        };
+        const std::vector<Profile> all_profiles = {android_profile, visionos_profile, ios_profile, tv_profile};
+        std::vector<Profile> profiles;
+        for (const auto& name : youtube_client_order(preferred_client)) {
+            for (const auto& profile : all_profiles) {
+                if (name == profile.name) { profiles.push_back(profile); break; }
+            }
+        }
 
         WatchContext watch_ctx = fetch_watch();
         if (watch_ctx.status == 429) {
             throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
         }
-        const std::string& visitor_data = watch_ctx.visitor_data;
+        std::string visitor_data = watch_ctx.visitor_data;
         const Json& watch_ipr = watch_ctx.player_response;
 
         auto any_xpe = [](const std::vector<SubtitleTrack>& tracks) -> bool {
@@ -2539,7 +2560,7 @@ public:
             Json ios_json;
             bool needs_ios = !watch_ipr.is_obj() || merged_subs.empty() || any_xpe(merged_subs);
             if (needs_ios) {
-                PlayerCallResult ir = call_player_fn(profiles[1], visitor_data);
+                PlayerCallResult ir = call_player_fn(ios_profile, visitor_data);
                 if (ir.status == 429) {
                     throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
                 }
@@ -2581,7 +2602,7 @@ public:
 
         Json chosen_resp, fallback_resp;
         std::vector<MediaFormat> chosen_fmts;
-        std::string hls_manifest, hls_ua, last_reason;
+        std::string hls_manifest, hls_ua, last_reason, chosen_client;
         bool detected_live = false;
         bool ios_tried = false;
         std::vector<std::vector<SubtitleTrack>> caption_lists;
@@ -2595,7 +2616,7 @@ public:
             const Json& wsd = watch_ipr["streamingData"];
             if (wsd.is_obj() && wsd.has("hlsManifestUrl") && !wsd["hlsManifestUrl"].str().empty()) {
                 hls_manifest = wsd["hlsManifestUrl"].str();
-                hls_ua = profiles[0].ua;
+                hls_ua = visionos_profile.ua;
             }
         }
 
@@ -2607,6 +2628,8 @@ public:
             }
             Json resp = std::move(pr.json);
             if (!resp.is_obj()) continue;
+            std::string rv = resp["responseContext"]["visitorData"].str();
+            if (!rv.empty()) visitor_data = rv;
 
             auto rcaps = parse_caption_tracks(resp);
             if (!rcaps.empty()) caption_lists.push_back(std::move(rcaps));
@@ -2631,6 +2654,7 @@ public:
             }
             if (detected_live && !hls_manifest.empty()) {
                 chosen_resp = resp;
+                chosen_client = prof.name;
                 break;
             }
 
@@ -2716,10 +2740,14 @@ public:
                 if (verify_tail_fn(probe->url, probe->filesize, prof.ua)) {
                     chosen_resp = resp;
                     chosen_fmts = std::move(parsed);
+                    chosen_client = prof.name;
                     break;
+                } else {
+                    last_reason = "stream preview ended early";
                 }
             } else if (!hls_manifest.empty()) {
                 chosen_resp = resp;
+                chosen_client = prof.name;
                 break;
             }
         }
@@ -2757,7 +2785,7 @@ public:
         info.subtitles = merge_caption_tracks(caption_lists);
         if (!ios_tried && (info.subtitles.empty() || any_xpe(info.subtitles))) {
             ios_tried = true;
-            PlayerCallResult ir = call_player_fn(profiles[1], visitor_data);
+            PlayerCallResult ir = call_player_fn(ios_profile, visitor_data);
             if (ir.status == 429) {
                 throw RateLimitException("YouTube rate-limited this request (HTTP 429).");
             }
@@ -2773,7 +2801,84 @@ public:
             throw std::runtime_error("YouTube: " + (last_reason.empty() ? "No playable non-DRM streams" : last_reason));
         }
         info.chapters = SponsorAndSubs::chapters_from_description(info.description, info.duration);
+        if (on_chosen && !chosen_client.empty()) on_chosen(chosen_client, visitor_data);
         return info;
+    }
+
+    // One retry with a fresh visitor if the player ladder fails and the session
+    // had one cached. The fresh visitor stays in memory; the saved session is
+    // replaced only when the retry succeeds. A terminal rate limit is not retried.
+    template <typename AttemptFn, typename FreshVisitorFn>
+    static MediaInfo run_with_session_recovery(
+        YouTubeSession& session,
+        const std::filesystem::path& config_dir,
+        AttemptFn&& attempt,
+        FreshVisitorFn&& fresh_visitor
+    ) {
+        try {
+            return attempt(session.visitor_data);
+        } catch (const RateLimitException&) {
+            throw;
+        } catch (...) {
+            std::exception_ptr first = std::current_exception();
+            std::string original = session.visitor_data;
+            if (original.empty()) std::rethrow_exception(first);
+            std::string fresh;
+            try { fresh = fresh_visitor(); } catch (...) {}
+            session.visitor_data = fresh;
+            try {
+                MediaInfo info = attempt(session.visitor_data);
+                if (fresh != original) save_youtube_session(config_dir, session);
+                return info;
+            } catch (...) {
+                session.visitor_data = original;
+                std::rethrow_exception(first);
+            }
+        }
+    }
+
+    static std::string fetch_fresh_visitor(const HTTPClient& client, const std::string& video_id) {
+        try {
+            auto sw = client.fetch("https://www.youtube.com/sw.js_data", "GET", {}, "", false, 1);
+            if (sw.status == 200) {
+                std::string text = sw.text();
+                auto pos = text.find("\"Cgt");
+                if (pos != std::string::npos) {
+                    auto q = text.find('"', pos + 1);
+                    if (q != std::string::npos) return text.substr(pos + 1, q - pos - 1);
+                }
+            }
+            auto wr = client.fetch(
+                "https://www.youtube.com/watch?v=" + video_id + "&bpctr=9999999999&has_verified=1",
+                "GET", {}, "", true, 1
+            );
+            if (wr.status == 200) {
+                std::string html = wr.text();
+                std::string v = strutil::find_json_field(html, "VISITOR_DATA");
+                if (!v.empty()) return v;
+                Json ipr = strutil::json_after("var ytInitialPlayerResponse =", html);
+                v = ipr["responseContext"]["visitorData"].str();
+                if (!v.empty()) return v;
+            }
+        } catch (...) {}
+        return "";
+    }
+
+    static void fill_upload_date(MediaInfo& info, const HTTPClient& client, const std::string& video_id) {
+        if (!info.upload_date.empty()) return;
+        try {
+            auto wr = client.fetch(
+                "https://www.youtube.com/watch?v=" + video_id + "&bpctr=9999999999&has_verified=1",
+                "GET", {}, "", true, 1
+            );
+            if (wr.status != 200) return;
+            std::string html = wr.text();
+            Json ipr = strutil::json_after("var ytInitialPlayerResponse =", html);
+            std::string date = ipr["microformat"]["playerMicroformatRenderer"]["publishDate"].str();
+            if (date.empty()) date = ipr["microformat"]["playerMicroformatRenderer"]["uploadDate"].str();
+            if (date.empty()) date = strutil::find_json_field(html, "uploadDate");
+            if (!date.empty()) info.upload_date = date;
+        } catch (...) {}
     }
 
     static MediaInfo extract(const ParsedURL& u, const std::string& raw_url, const HTTPClient& client, bool subs_only = false) {
@@ -2799,28 +2904,16 @@ public:
         }
         if (vid.empty()) throw std::runtime_error("Could not extract YouTube video ID");
 
-        return extract_video_with_deps(
+        YouTubeSession session = load_youtube_session(std::filesystem::path(client.config_dir));
+        const std::filesystem::path config_dir(client.config_dir);
+        auto attempt = [&](const std::string& cached_visitor) -> MediaInfo {
+            return extract_video_with_deps(
             vid,
             subs_only,
             [&]() -> WatchContext {
                 WatchContext wc;
-                auto wr = client.fetch("https://www.youtube.com/watch?v=" + vid + "&bpctr=9999999999&has_verified=1");
-                wc.status = wr.status;
-                if (wr.status == 429) return wc;
-                if (wr.status == 200) {
-                    std::string whtml = wr.text();
-                    wc.visitor_data = strutil::find_json_field(whtml, "VISITOR_DATA");
-                    wc.player_response = strutil::json_after("var ytInitialPlayerResponse =", whtml);
-                }
-                if (!subs_only && wc.visitor_data.empty()) {
-                    auto sw = client.fetch("https://www.youtube.com/sw.js_data", "GET", {}, "", false);
-                    if (sw.status == 429) { wc.status = 429; return wc; }
-                    auto pos = sw.text().find("\"Cgt");
-                    if (pos != std::string::npos) {
-                        auto q2 = sw.text().find('"', pos + 1);
-                        if (q2 != std::string::npos) wc.visitor_data = sw.text().substr(pos + 1, q2 - pos - 1);
-                    }
-                }
+                wc.status = 200;
+                wc.visitor_data = cached_visitor;
                 return wc;
             },
             [&](const Profile& prof, const std::string& vd) -> PlayerCallResult {
@@ -2831,8 +2924,20 @@ public:
             },
             [&](const std::string& manifest, const std::string& ua) -> std::vector<MediaFormat> {
                 return HLSEngine::extract_formats(client, manifest, {{"User-Agent", ua}}, "hls");
+            },
+            session.last_client,
+            [&](const std::string& client_name, const std::string& used_visitor) {
+                session.last_client = client_name;
+                if (!used_visitor.empty()) session.visitor_data = used_visitor;
+                save_youtube_session(config_dir, session);
             }
+            );
+        };
+        MediaInfo info = run_with_session_recovery(
+            session, config_dir, attempt, [&]() { return fetch_fresh_visitor(client, vid); }
         );
+        fill_upload_date(info, client, vid);
+        return info;
     }
 };
 

@@ -243,7 +243,7 @@ struct SubsAndYouTubeTests {
                 )
                 expect(false, "expected terminal 429 to throw")
             } catch ExtractorError.rateLimited {
-                expect(callsOn429 == ["VISIONOS"], "stopped after first terminal 429 without switching profiles: \(callsOn429)")
+                expect(callsOn429 == ["ANDROID"], "stopped after first terminal 429 without switching profiles: \(callsOn429)")
             } catch {
                 expect(false, "unexpected error on terminal 429: \(error)")
             }
@@ -288,7 +288,7 @@ struct SubsAndYouTubeTests {
                     )
                     expect(false, "expected media range 429 to throw")
                 } catch ExtractorError.rateLimited {
-                    expect(rangePlayerCalls == ["VISIONOS"], "range 429 stopped after 1 player POST without switching profiles: \(rangePlayerCalls)")
+                    expect(rangePlayerCalls == ["ANDROID"], "range 429 stopped after 1 player POST without switching profiles: \(rangePlayerCalls)")
                     expect(rangeTailCalls == 1, "range 429 stopped after 1 range GET: got \(rangeTailCalls)")
                 } catch {
                     expect(false, "unexpected error on range 429: \(error)")
@@ -320,11 +320,41 @@ struct SubsAndYouTubeTests {
                     )
                     expect(false, "expected HLS 429 (isLive=\(isLiveCase)) to throw")
                 } catch ExtractorError.rateLimited {
-                    expect(hlsPlayerCalls == ["VISIONOS"], "HLS 429 (isLive=\(isLiveCase)) stopped before IOS fallback: \(hlsPlayerCalls)")
+                    expect(hlsPlayerCalls == ["ANDROID"], "HLS 429 (isLive=\(isLiveCase)) stopped before IOS fallback: \(hlsPlayerCalls)")
                     expect(hlsCalls == 1, "HLS 429 (isLive=\(isLiveCase)) made 1 HLS fetch: got \(hlsCalls)")
                 } catch {
                     expect(false, "unexpected error on HLS 429 (isLive=\(isLiveCase)): \(error)")
                 }
+            }
+
+            // Persisted preferred client runs first and is reported on success
+            do {
+            var preferredCalls: [String] = []
+            var preferredChosen: String?
+            var preferredVisitor: String?
+            let preferredFmt: [String: Any] = ["itag": 18, "url": "https://media.example.test/v.mp4", "mimeType": "video/mp4", "contentLength": "1000000"]
+            let preferredInfo = try await YouTubeExtractor.extractVideoWithDeps(
+                videoID: "dQw4w9WgXcQ",
+                subsOnly: false,
+                fetchWatch: { YouTubeExtractor.WatchContext(visitorData: "CgtTEST", playerResponse: nil) },
+                callPlayer: { prof, _, _ in
+                    preferredCalls.append(prof.name)
+                    return makePlayerResp(formats: [preferredFmt])
+                },
+                verifyTail: { _, _, _ in true },
+                extractHLS: { _, _ in [] },
+                preferredClient: "IOS",
+                onChosenClient: { name, visitor in
+                    preferredChosen = name
+                    preferredVisitor = visitor
+                }
+            )
+            expect(preferredCalls == ["IOS"], "preferred client runs first: \(preferredCalls)")
+            expect(preferredChosen == "IOS", "chosen client reported: \(preferredChosen ?? "nil")")
+            expect(preferredVisitor == "CgtTEST", "chosen visitor reported: \(preferredVisitor ?? "nil")")
+            expect(!preferredInfo.formats.isEmpty, "preferred client returned a format")
+            } catch {
+                expect(false, "preferred client test threw: \(error)")
             }
 
             // Oversized Retry-After formatting never traps

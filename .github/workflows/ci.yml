@@ -35,6 +35,11 @@ jobs:
             tests/swift/PngStripTests.swift \
             -o "$RUNNER_TEMP/ubit-png-strip-tests"
           "$RUNNER_TEMP/ubit-png-strip-tests"
+          swiftc -parse-as-library -target arm64-apple-macos14.0 \
+            Sources/Extractors/YouTubeSession.swift \
+            tests/swift/YouTubeSessionTests.swift \
+            -o "$RUNNER_TEMP/ubit-youtube-session-tests"
+          "$RUNNER_TEMP/ubit-youtube-session-tests"
       - name: Verify CLI & Agent Contract
         run: |
           ./dist/ubit version
@@ -52,6 +57,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install aarch64 cross-compiler & binutils
         run: sudo apt-get update && sudo apt-get install -y g++-aarch64-linux-gnu file binutils
+      - name: Run C++ YouTube tests
+        run: |
+          g++ -std=c++20 -I linux/src linux/tests/youtube_session_test.cpp -o "$RUNNER_TEMP/ubit-youtube-session-test"
+          "$RUNNER_TEMP/ubit-youtube-session-test"
+          g++ -std=c++20 -pthread -I linux/src linux/tests/subs_and_youtube_test.cpp -o "$RUNNER_TEMP/ubit-subs-and-youtube-test"
+          "$RUNNER_TEMP/ubit-subs-and-youtube-test"
       - name: Build Linux (amd64, arm64) and Android/Termux (android-arm64) archives
         run: ./linux/build_linux.sh
       - name: Verify Linux amd64 & Android Bionic ELF linkage

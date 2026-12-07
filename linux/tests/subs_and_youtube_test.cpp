@@ -281,7 +281,7 @@ int main() {
             threw = std::string(ex.what()).find("429") != std::string::npos;
         }
         assert(threw);
-        assert(calls_429.size() == 1 && calls_429[0] == "VISIONOS");
+        assert(calls_429.size() == 1 && calls_429[0] == "ANDROID");
 
         // Oversized Retry-After delta-seconds and far-future HTTP-date cap safely without overflow
         assert(HTTPClient::parse_retry_after_ms("99999999999999999999", now_epoch) == 86400LL * 365LL * 1000LL);
@@ -340,7 +340,7 @@ int main() {
                 caught_429 = true;
             }
             assert(caught_429);
-            assert(range_player_calls.size() == 1 && range_player_calls[0] == "VISIONOS");
+            assert(range_player_calls.size() == 1 && range_player_calls[0] == "ANDROID");
             assert(srv.hits.load() == 1);
         }
 
@@ -377,8 +377,39 @@ int main() {
                 caught_429 = true;
             }
             assert(caught_429);
-            assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "VISIONOS");
+            assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "ANDROID");
             assert(srv.hits.load() == 1);
+        }
+
+        // Persisted preferred client runs first and is reported on success
+        {
+            std::vector<std::string> preferred_calls;
+            std::string chosen_client;
+            std::string chosen_visitor;
+            Json sample_fmt = Json::object();
+            sample_fmt["itag"] = (int64_t)18;
+            sample_fmt["url"] = "https://media.example.test/v.mp4";
+            sample_fmt["mimeType"] = "video/mp4";
+            sample_fmt["contentLength"] = "1000000";
+            (void)YouTubeExtractor::extract_video_with_deps(
+                "dQw4w9WgXcQ",
+                false,
+                [&]() { return YouTubeExtractor::WatchContext{"CgtTEST", Json(), 200}; },
+                [&](const auto& prof, const std::string&) {
+                    preferred_calls.push_back(prof.name);
+                    return YouTubeExtractor::PlayerCallResult{make_player_resp("OK", {}, {sample_fmt}), 200};
+                },
+                [&](const std::string&, int64_t, const std::string&) { return true; },
+                [&](const std::string&, const std::string&) { return std::vector<MediaFormat>{}; },
+                "IOS",
+                [&](const std::string& name, const std::string& visitor) {
+                    chosen_client = name;
+                    chosen_visitor = visitor;
+                }
+            );
+            assert(preferred_calls.size() == 1 && preferred_calls[0] == "IOS");
+            assert(chosen_client == "IOS");
+            assert(chosen_visitor == "CgtTEST");
         }
         ++passed_cases;
     }
@@ -1071,6 +1102,114 @@ int main() {
             expect_unwritable(ro_dir / "sample.info.json");
             ::chmod(ro_dir.c_str(), 0700);
         }
+        // A cached visitor that fails gets one fresh-visitor retry; a terminal 429 never retries.
+        {
+            fs::path recovery_dir = tmp / "yt-recovery";
+            fs::create_directories(recovery_dir, ec);
+            YouTubeSession session;
+            session.visitor_data = "CgtCACHED";
+            session.last_client = "ANDROID";
+            save_youtube_session(recovery_dir, session);
+
+            std::vector<std::string> seen;
+            int attempts = 0;
+            int fresh_calls = 0;
+            MediaInfo ok;
+            ok.id = "recovered";
+            ok.title = "Recovered";
+            MediaInfo out = YouTubeExtractor::run_with_session_recovery(
+                session, recovery_dir,
+                [&](const std::string& visitor) -> MediaInfo {
+                    seen.push_back(visitor);
+                    if (attempts++ == 0) throw std::runtime_error("player challenge");
+                    return ok;
+                },
+                [&]() -> std::string { ++fresh_calls; return "CgtFRESH"; }
+            );
+            assert(seen.size() == 2 && seen[0] == "CgtCACHED" && seen[1] == "CgtFRESH");
+            assert(out.title == "Recovered");
+            assert(fresh_calls == 1);
+            assert(session.visitor_data == "CgtFRESH");
+            YouTubeSession saved = load_youtube_session(recovery_dir);
+            assert(saved.visitor_data == "CgtFRESH");
+            assert(saved.last_client == "ANDROID");
+
+            int rl_calls = 0;
+            bool rl_threw = false;
+            try {
+                YouTubeExtractor::run_with_session_recovery(
+                    session, recovery_dir,
+                    [&](const std::string&) -> MediaInfo {
+                        ++rl_calls;
+                        throw RateLimitException("429");
+                    },
+                    [&]() -> std::string { return "CgtNOPE"; }
+                );
+            } catch (const RateLimitException&) {
+                rl_threw = true;
+            }
+            assert(rl_threw && rl_calls == 1);
+            assert(session.visitor_data == "CgtFRESH");
+
+            YouTubeSession empty_session;
+            empty_session.visitor_data = "CgtCACHED";
+            empty_session.last_client = "IOS";
+            std::vector<std::string> empty_seen;
+            int empty_attempts = 0;
+            MediaInfo empty_ok;
+            empty_ok.title = "EmptyOK";
+            MediaInfo empty_out = YouTubeExtractor::run_with_session_recovery(
+                empty_session, recovery_dir,
+                [&](const std::string& visitor) -> MediaInfo {
+                    empty_seen.push_back(visitor);
+                    if (empty_attempts++ == 0) throw std::runtime_error("player challenge");
+                    return empty_ok;
+                },
+                [&]() -> std::string { return ""; }
+            );
+            assert(empty_seen.size() == 2 && empty_seen[0] == "CgtCACHED" && empty_seen[1].empty());
+            assert(empty_out.title == "EmptyOK");
+            assert(empty_session.visitor_data.empty());
+            ++passed_cases;
+        }
+
+        {
+            fs::path recovery_fail_dir = tmp / "yt-recovery-fail";
+            fs::create_directories(recovery_fail_dir, ec);
+            YouTubeSession session;
+            session.visitor_data = "CgtCACHED";
+            session.last_client = "ANDROID";
+            save_youtube_session(recovery_fail_dir, session);
+
+            int calls = 0;
+            int fresh_calls = 0;
+            std::string first_message;
+            bool threw = false;
+            try {
+                YouTubeExtractor::run_with_session_recovery(
+                    session, recovery_fail_dir,
+                    [&](const std::string&) -> MediaInfo {
+                        ++calls;
+                        if (calls == 1) throw std::runtime_error("first failure");
+                        throw std::runtime_error("second failure");
+                    },
+                    [&]() -> std::string { ++fresh_calls; return "CgtFRESH"; }
+                );
+            } catch (const std::exception& e) {
+                threw = true;
+                first_message = e.what();
+            }
+            assert(threw);
+            assert(calls == 2 && fresh_calls == 1);
+            assert(first_message == "first failure");
+            assert(session.visitor_data == "CgtCACHED");
+            YouTubeSession saved = load_youtube_session(recovery_fail_dir);
+            assert(saved.visitor_data == "CgtCACHED");
+            assert(saved.last_client == "ANDROID");
+            fs::remove_all(recovery_fail_dir, ec);
+            ++passed_cases;
+        }
+
         fs::remove_all(tmp, ec);
         ++passed_cases;
     }

@@ -281,7 +281,7 @@ int main() {
             threw = std::string(ex.what()).find("429") != std::string::npos;
         }
         assert(threw);
-        assert(calls_429.size() == 1 && calls_429[0] == "VISIONOS");
+        assert(calls_429.size() == 1 && calls_429[0] == "ANDROID");
 
         // Oversized Retry-After delta-seconds and far-future HTTP-date cap safely without overflow
         assert(HTTPClient::parse_retry_after_ms("99999999999999999999", now_epoch) == 86400LL * 365LL * 1000LL);
@@ -340,7 +340,7 @@ int main() {
                 caught_429 = true;
             }
             assert(caught_429);
-            assert(range_player_calls.size() == 1 && range_player_calls[0] == "VISIONOS");
+            assert(range_player_calls.size() == 1 && range_player_calls[0] == "ANDROID");
             assert(srv.hits.load() == 1);
         }
 
@@ -377,8 +377,39 @@ int main() {
                 caught_429 = true;
             }
             assert(caught_429);
-            assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "VISIONOS");
+            assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "ANDROID");
             assert(srv.hits.load() == 1);
+        }
+
+        // Persisted preferred client runs first and is reported on success
+        {
+            std::vector<std::string> preferred_calls;
+            std::string chosen_client;
+            std::string chosen_visitor;
+            Json sample_fmt = Json::object();
+            sample_fmt["itag"] = (int64_t)18;
+            sample_fmt["url"] = "https://media.example.test/v.mp4";
+            sample_fmt["mimeType"] = "video/mp4";
+            sample_fmt["contentLength"] = "1000000";
+            (void)YouTubeExtractor::extract_video_with_deps(
+                "dQw4w9WgXcQ",
+                false,
+                [&]() { return YouTubeExtractor::WatchContext{"CgtTEST", Json(), 200}; },
+                [&](const auto& prof, const std::string&) {
+                    preferred_calls.push_back(prof.name);
+                    return YouTubeExtractor::PlayerCallResult{make_player_resp("OK", {}, {sample_fmt}), 200};
+                },
+                [&](const std::string&, int64_t, const std::string&) { return true; },
+                [&](const std::string&, const std::string&) { return std::vector<MediaFormat>{}; },
+                "IOS",
+                [&](const std::string& name, const std::string& visitor) {
+                    chosen_client = name;
+                    chosen_visitor = visitor;
+                }
+            );
+            assert(preferred_calls.size() == 1 && preferred_calls[0] == "IOS");
+            assert(chosen_client == "IOS");
+            assert(chosen_visitor == "CgtTEST");
         }
         ++passed_cases;
     }

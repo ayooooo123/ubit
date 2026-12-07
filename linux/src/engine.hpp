@@ -219,6 +219,8 @@ inline HTTPClient make_http_client(
     c.proxy_url = !o.proxy.empty() ? o.proxy : s.proxy;
     if (!o.user_agent.empty()) c.user_agent = o.user_agent;
     c.extra_headers = o.extra_headers;
+    c.config_dir = (config_dir.empty() ? AppPaths::config_dir() : config_dir).string();
+    AppPaths::ensure_dir(c.config_dir);
     if (!o.referer.empty()) c.extra_headers["Referer"] = o.referer;
     int64_t bps = parse_rate_limit(!o.rate_limit.empty() ? o.rate_limit : s.rate_limit);
     c.limiter = std::make_shared<RateLimiter>(bps);

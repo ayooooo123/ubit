@@ -91,6 +91,19 @@ public struct YouTubeExtractor: SiteExtractor {
         requiresJS: false
     )
 
+    private static let androidProfile = YTClientProfile(
+        label: "android",
+        name: "ANDROID",
+        version: "20.10.38",
+        clientNameHeader: "3",
+        userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
+        extraFields: [
+            "androidSdkVersion": 35,
+        ],
+        supportsCookies: false,
+        requiresJS: false
+    )
+
     private static let iosProfile = YTClientProfile(
         label: "ios",
         name: "IOS",
@@ -217,8 +230,9 @@ public struct YouTubeExtractor: SiteExtractor {
         return orderedKeys.compactMap { byKey[$0] }
     }
 
-    private func fetchWatchContext(videoID: String, client: HTTPClient, skipSWFallback: Bool = false) async throws -> WatchContext {
+    private func fetchWatchContext(videoID: String, client: HTTPClient, cachedVisitor: String? = nil, skipSWFallback: Bool = false) async throws -> WatchContext {
         var ctx = WatchContext()
+        ctx.visitorData = cachedVisitor
         do {
             let (html, _) = try await client.fetchText(
                 url: "https://www.youtube.com/watch?v=\(videoID)&bpctr=9999999999&has_verified=1",
@@ -247,6 +261,7 @@ public struct YouTubeExtractor: SiteExtractor {
                 }
             }
         }
+        if let cachedVisitor, !cachedVisitor.isEmpty { ctx.visitorData = cachedVisitor }
         return ctx
     }
 
@@ -271,11 +286,26 @@ public struct YouTubeExtractor: SiteExtractor {
     }
 
     private func extractVideo(videoID: String, client: HTTPClient, subsOnly: Bool = false) async throws -> MediaInfo {
-        try await Self.extractVideoWithDeps(
+        let session = YouTubeSessionStore.load(from: AppPaths.appSupportDir)
+        return try await Self.extractVideoWithDeps(
             videoID: videoID,
             subsOnly: subsOnly,
             fetchWatch: {
-                try await self.fetchWatchContext(videoID: videoID, client: client, skipSWFallback: subsOnly)
+                do {
+                    return try await self.fetchWatchContext(
+                        videoID: videoID,
+                        client: client,
+                        cachedVisitor: session.visitorData.isEmpty ? nil : session.visitorData,
+                        skipSWFallback: subsOnly
+                    )
+                } catch {
+                    if Self.isRateLimitError(error) {
+                        var fallback = WatchContext()
+                        fallback.visitorData = session.visitorData.isEmpty ? nil : session.visitorData
+                        return fallback
+                    }
+                    throw error
+                }
             },
             callPlayer: { profile, visitorData, sts in
                 try await self.callPlayer(videoID: videoID, profile: profile, visitorData: visitorData, sts: sts, client: client)
@@ -291,6 +321,13 @@ public struct YouTubeExtractor: SiteExtractor {
             },
             sleepMs: { ms in
                 try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+            },
+            preferredClient: session.lastClient.isEmpty ? nil : session.lastClient,
+            onChosenClient: { name, usedVisitor in
+                var updated = session
+                updated.lastClient = name
+                if let usedVisitor, !usedVisitor.isEmpty { updated.visitorData = usedVisitor }
+                YouTubeSessionStore.save(updated, to: AppPaths.appSupportDir)
             }
         )
     }
@@ -303,7 +340,9 @@ public struct YouTubeExtractor: SiteExtractor {
         loadSolver: (String?) async -> AnyObject? = { _ in nil },
         verifyTail: (String, Int64?, String) async throws -> Bool,
         extractHLS: (String, String) async throws -> [MediaFormat],
-        sleepMs: (Int) async -> Void = { _ in }
+        sleepMs: (Int) async -> Void = { _ in },
+        preferredClient: String? = nil,
+        onChosenClient: ((String, String?) -> Void)? = nil
     ) async throws -> MediaInfo {
         let watchCtx: WatchContext
         do {
@@ -384,17 +423,25 @@ public struct YouTubeExtractor: SiteExtractor {
             await sleepMs(min(4000, skipMs))
         }
 
-        let candidateProfiles: [YTClientProfile] = [
+        var usedVisitor = watchCtx.visitorData
+        var candidateProfiles: [YTClientProfile] = [
+            Self.androidProfile,
             Self.visionOSProfile,
-            Self.tvSamsungProfile,
             Self.iosProfile,
+            Self.tvSamsungProfile,
             Self.webProfile,
         ]
+        if let preferredClient,
+           let index = candidateProfiles.firstIndex(where: { $0.name == preferredClient }) {
+            let preferred = candidateProfiles.remove(at: index)
+            candidateProfiles.insert(preferred, at: 0)
+        }
 
         var chosenResp: [String: Any]?
         var fallbackResp: [String: Any]?
         var fallbackMicro: [String: Any]?
         var chosenFormats: [MediaFormat] = []
+        var chosenClientLabel: String?
         var chosenHLSManifest: String? = (watchCtx.playerResponse?["streamingData"] as? [String: Any])?["hlsManifestUrl"] as? String
         var chosenHLSUA: String = Self.visionOSProfile.userAgent
         var detectedLive = ((watchCtx.playerResponse?["videoDetails"] as? [String: Any])?["isLiveContent"] as? Bool == true) &&
@@ -414,7 +461,7 @@ public struct YouTubeExtractor: SiteExtractor {
             if profile.name == "IOS" { iosTried = true }
             let resp: [String: Any]
             do {
-                resp = try await callPlayer(profile, watchCtx.visitorData, profile.requiresJS ? watchCtx.sts : nil)
+                resp = try await callPlayer(profile, usedVisitor, profile.requiresJS ? watchCtx.sts : nil)
             } catch {
                 if isRateLimitError(error) {
                     throw rateLimitExtractorError(error)
@@ -422,6 +469,11 @@ public struct YouTubeExtractor: SiteExtractor {
                 continue
             }
 
+            if usedVisitor == nil || usedVisitor!.isEmpty {
+                if let rv = (resp["responseContext"] as? [String: Any])?["visitorData"] as? String, !rv.isEmpty {
+                    usedVisitor = rv
+                }
+            }
             let respCaps = parseCaptionTracks(from: resp)
             if !respCaps.isEmpty {
                 captionLists.append(respCaps)
@@ -453,6 +505,7 @@ public struct YouTubeExtractor: SiteExtractor {
             }
             if detectedLive, chosenHLSManifest != nil {
                 chosenResp = resp
+                chosenClientLabel = profile.name
                 break
             }
 
@@ -552,10 +605,12 @@ public struct YouTubeExtractor: SiteExtractor {
                 if playable {
                     chosenResp = resp
                     chosenFormats = parsed
+                    chosenClientLabel = profile.name
                     break
                 }
             } else if sd["hlsManifestUrl"] != nil {
                 chosenResp = resp
+                chosenClientLabel = profile.name
                 break
             }
         }
@@ -613,7 +668,7 @@ public struct YouTubeExtractor: SiteExtractor {
         if !iosTried && (subtitles.isEmpty || subtitles.contains(where: { isXPECaptionURL($0.url) })) {
             iosTried = true
             do {
-                let iosResp = try await callPlayer(Self.iosProfile, watchCtx.visitorData, nil)
+                let iosResp = try await callPlayer(Self.iosProfile, usedVisitor, nil)
                 let iosSubs = parseCaptionTracks(from: iosResp)
                 if !iosSubs.isEmpty {
                     captionLists.append(iosSubs)
@@ -632,6 +687,9 @@ public struct YouTubeExtractor: SiteExtractor {
         }
 
         let chapters = SponsorAndSubtitles.chaptersFromDescription(description, totalDuration: duration)
+        if let chosenClient = chosenClientLabel {
+            onChosenClient?(chosenClient, usedVisitor)
+        }
 
         return MediaInfo(
             id: videoID,

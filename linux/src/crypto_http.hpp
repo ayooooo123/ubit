@@ -492,6 +492,7 @@ public:
     std::string proxy_url;
     std::string user_agent = DEFAULT_UA;
     std::map<std::string, std::string> extra_headers;
+    std::string config_dir;
     std::shared_ptr<RateLimiter> limiter = std::make_shared<RateLimiter>(0);
 #ifdef UBIT_SDK
     const ubit_net_vtable* net = nullptr;

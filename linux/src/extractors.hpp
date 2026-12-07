@@ -2628,10 +2628,8 @@ public:
             }
             Json resp = std::move(pr.json);
             if (!resp.is_obj()) continue;
-            if (visitor_data.empty()) {
-                std::string rv = resp["responseContext"]["visitorData"].str();
-                if (!rv.empty()) visitor_data = rv;
-            }
+            std::string rv = resp["responseContext"]["visitorData"].str();
+            if (!rv.empty()) visitor_data = rv;
 
             auto rcaps = parse_caption_tracks(resp);
             if (!rcaps.empty()) caption_lists.push_back(std::move(rcaps));
@@ -2807,6 +2805,76 @@ public:
         return info;
     }
 
+    // One retry with a fresh visitor if the player ladder fails and the session
+    // had one cached. A terminal rate limit is not retried.
+    template <typename AttemptFn, typename FreshVisitorFn>
+    static MediaInfo run_with_session_recovery(
+        YouTubeSession& session,
+        const std::filesystem::path& config_dir,
+        AttemptFn&& attempt,
+        FreshVisitorFn&& fresh_visitor
+    ) {
+        try {
+            return attempt(session.visitor_data);
+        } catch (const RateLimitException&) {
+            throw;
+        } catch (const std::exception&) {
+            session.visitor_data.clear();
+            save_youtube_session(config_dir, session);
+            std::string fresh;
+            try { fresh = fresh_visitor(); } catch (...) {}
+            if (!fresh.empty()) {
+                session.visitor_data = fresh;
+                save_youtube_session(config_dir, session);
+            }
+            return attempt(session.visitor_data);
+        }
+    }
+
+    static std::string fetch_fresh_visitor(const HTTPClient& client, const std::string& video_id) {
+        try {
+            auto sw = client.fetch("https://www.youtube.com/sw.js_data", "GET", {}, "", false, 1);
+            if (sw.status == 200) {
+                std::string text = sw.text();
+                auto pos = text.find("\"Cgt");
+                if (pos != std::string::npos) {
+                    auto q = text.find('"', pos + 1);
+                    if (q != std::string::npos) return text.substr(pos + 1, q - pos - 1);
+                }
+            }
+            auto wr = client.fetch(
+                "https://www.youtube.com/watch?v=" + video_id + "&bpctr=9999999999&has_verified=1",
+                "GET", {}, "", true, 1
+            );
+            if (wr.status == 200) {
+                std::string html = wr.text();
+                std::string v = strutil::find_json_field(html, "VISITOR_DATA");
+                if (!v.empty()) return v;
+                Json ipr = strutil::json_after("var ytInitialPlayerResponse =", html);
+                v = ipr["responseContext"]["visitorData"].str();
+                if (!v.empty()) return v;
+            }
+        } catch (...) {}
+        return "";
+    }
+
+    static void fill_upload_date(MediaInfo& info, const HTTPClient& client, const std::string& video_id) {
+        if (!info.upload_date.empty()) return;
+        try {
+            auto wr = client.fetch(
+                "https://www.youtube.com/watch?v=" + video_id + "&bpctr=9999999999&has_verified=1",
+                "GET", {}, "", true, 1
+            );
+            if (wr.status != 200) return;
+            std::string html = wr.text();
+            Json ipr = strutil::json_after("var ytInitialPlayerResponse =", html);
+            std::string date = ipr["microformat"]["playerMicroformatRenderer"]["publishDate"].str();
+            if (date.empty()) date = ipr["microformat"]["playerMicroformatRenderer"]["uploadDate"].str();
+            if (date.empty()) date = strutil::find_json_field(html, "uploadDate");
+            if (!date.empty()) info.upload_date = date;
+        } catch (...) {}
+    }
+
     static MediaInfo extract(const ParsedURL& u, const std::string& raw_url, const HTTPClient& client, bool subs_only = false) {
         std::string vid = extract_vid(u);
         std::string list_id = strutil::query_param(u.query, "list");
@@ -2831,13 +2899,15 @@ public:
         if (vid.empty()) throw std::runtime_error("Could not extract YouTube video ID");
 
         YouTubeSession session = load_youtube_session(std::filesystem::path(client.config_dir));
-        return extract_video_with_deps(
+        const std::filesystem::path config_dir(client.config_dir);
+        auto attempt = [&](const std::string& cached_visitor) -> MediaInfo {
+            return extract_video_with_deps(
             vid,
             subs_only,
             [&]() -> WatchContext {
                 WatchContext wc;
                 wc.status = 200;
-                wc.visitor_data = session.visitor_data;
+                wc.visitor_data = cached_visitor;
                 return wc;
             },
             [&](const Profile& prof, const std::string& vd) -> PlayerCallResult {
@@ -2853,9 +2923,15 @@ public:
             [&](const std::string& client_name, const std::string& used_visitor) {
                 session.last_client = client_name;
                 if (!used_visitor.empty()) session.visitor_data = used_visitor;
-                save_youtube_session(std::filesystem::path(client.config_dir), session);
+                save_youtube_session(config_dir, session);
             }
+            );
+        };
+        MediaInfo info = run_with_session_recovery(
+            session, config_dir, attempt, [&]() { return fetch_fresh_visitor(client, vid); }
         );
+        fill_upload_date(info, client, vid);
+        return info;
     }
 };
 

@@ -287,49 +287,67 @@ public struct YouTubeExtractor: SiteExtractor {
 
     private func extractVideo(videoID: String, client: HTTPClient, subsOnly: Bool = false) async throws -> MediaInfo {
         let session = YouTubeSessionStore.load(from: AppPaths.appSupportDir)
-        return try await Self.extractVideoWithDeps(
-            videoID: videoID,
-            subsOnly: subsOnly,
-            fetchWatch: {
-                do {
-                    return try await self.fetchWatchContext(
-                        videoID: videoID,
-                        client: client,
-                        cachedVisitor: session.visitorData.isEmpty ? nil : session.visitorData,
-                        skipSWFallback: subsOnly
-                    )
-                } catch {
-                    if Self.isRateLimitError(error) {
-                        var fallback = WatchContext()
-                        fallback.visitorData = session.visitorData.isEmpty ? nil : session.visitorData
-                        return fallback
+
+        func attempt(cachedVisitor: String?) async throws -> MediaInfo {
+            try await Self.extractVideoWithDeps(
+                videoID: videoID,
+                subsOnly: subsOnly,
+                fetchWatch: {
+                    do {
+                        return try await self.fetchWatchContext(
+                            videoID: videoID,
+                            client: client,
+                            cachedVisitor: cachedVisitor,
+                            skipSWFallback: subsOnly
+                        )
+                    } catch {
+                        if Self.isRateLimitError(error) {
+                            var fallback = WatchContext()
+                            fallback.visitorData = cachedVisitor
+                            return fallback
+                        }
+                        throw error
                     }
-                    throw error
+                },
+                callPlayer: { profile, visitorData, sts in
+                    try await self.callPlayer(videoID: videoID, profile: profile, visitorData: visitorData, sts: sts, client: client)
+                },
+                loadSolver: { jsURL in
+                    try? await self.loadPlayerCipherSolver(videoID: videoID, knownJSURL: jsURL, client: client)
+                },
+                verifyTail: { url, clen, ua in
+                    try await self.verifyTailRangePlayable(url: url, contentLength: clen, userAgent: ua, client: client)
+                },
+                extractHLS: { manifestURL, ua in
+                    try await HLSEngine.extractFormats(client: client, playlistURL: manifestURL, headers: ["User-Agent": ua], idPrefix: "hls")
+                },
+                sleepMs: { ms in
+                    try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                },
+                preferredClient: session.lastClient.isEmpty ? nil : session.lastClient,
+                onChosenClient: { name, usedVisitor in
+                    var updated = session
+                    updated.lastClient = name
+                    if let usedVisitor, !usedVisitor.isEmpty {
+                        updated.visitorData = usedVisitor
+                    } else if cachedVisitor == nil {
+                        updated.visitorData = ""
+                    }
+                    YouTubeSessionStore.save(updated, to: AppPaths.appSupportDir)
                 }
-            },
-            callPlayer: { profile, visitorData, sts in
-                try await self.callPlayer(videoID: videoID, profile: profile, visitorData: visitorData, sts: sts, client: client)
-            },
-            loadSolver: { jsURL in
-                try? await self.loadPlayerCipherSolver(videoID: videoID, knownJSURL: jsURL, client: client)
-            },
-            verifyTail: { url, clen, ua in
-                try await self.verifyTailRangePlayable(url: url, contentLength: clen, userAgent: ua, client: client)
-            },
-            extractHLS: { manifestURL, ua in
-                try await HLSEngine.extractFormats(client: client, playlistURL: manifestURL, headers: ["User-Agent": ua], idPrefix: "hls")
-            },
-            sleepMs: { ms in
-                try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
-            },
-            preferredClient: session.lastClient.isEmpty ? nil : session.lastClient,
-            onChosenClient: { name, usedVisitor in
-                var updated = session
-                updated.lastClient = name
-                if let usedVisitor, !usedVisitor.isEmpty { updated.visitorData = usedVisitor }
-                YouTubeSessionStore.save(updated, to: AppPaths.appSupportDir)
-            }
-        )
+            )
+        }
+
+        let cachedVisitor = session.visitorData.isEmpty ? nil : session.visitorData
+        do {
+            return try await attempt(cachedVisitor: cachedVisitor)
+        } catch {
+            guard cachedVisitor != nil, !Self.isRateLimitError(error) else { throw error }
+            var cleared = session
+            cleared.visitorData = ""
+            YouTubeSessionStore.save(cleared, to: AppPaths.appSupportDir)
+            return try await attempt(cachedVisitor: nil)
+        }
     }
 
     public static func extractVideoWithDeps(
@@ -469,10 +487,8 @@ public struct YouTubeExtractor: SiteExtractor {
                 continue
             }
 
-            if usedVisitor == nil || usedVisitor!.isEmpty {
-                if let rv = (resp["responseContext"] as? [String: Any])?["visitorData"] as? String, !rv.isEmpty {
-                    usedVisitor = rv
-                }
+            if let rv = (resp["responseContext"] as? [String: Any])?["visitorData"] as? String, !rv.isEmpty {
+                usedVisitor = rv
             }
             let respCaps = parseCaptionTracks(from: resp)
             if !respCaps.isEmpty {

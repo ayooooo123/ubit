@@ -12,6 +12,9 @@ public struct DASHRepresentation: Sendable {
     public var initURL: String?
     public var segmentURLs: [String]
     public var isLive: Bool
+    /// True only when `segmentURLs` was estimated from `mediaPresentationDuration / duration`
+    /// rather than explicitly enumerated (e.g. via `<SegmentTimeline>`).
+    public var hasEstimatedSegmentCount: Bool = false
 }
 
 private final class MPDXMLParser: NSObject, XMLParserDelegate {
@@ -134,6 +137,7 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
 
         var initU: String?
         var segs: [String] = []
+        var hasEstimatedSegmentCount = false
 
         if let tpl = repTemplate ?? adaptTemplate {
             let timeline = !repTimeline.isEmpty ? repTimeline : adaptTimeline
@@ -160,6 +164,7 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
                         }
                     }
                 } else if let durAttr = tpl["duration"].flatMap(Double.init), durAttr > 0, let totalDur = mediaDuration {
+                    hasEstimatedSegmentCount = true
                     let segDurSec = durAttr / timescale
                     let count = max(1, Int(ceil(totalDur / segDurSec)))
                     for i in 0..<count {
@@ -186,7 +191,8 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
             baseURL: segs.isEmpty ? resolvedRepBase.absoluteString : nil,
             initURL: initU,
             segmentURLs: segs,
-            isLive: isDynamic
+            isLive: isDynamic,
+            hasEstimatedSegmentCount: hasEstimatedSegmentCount
         ))
     }
 
@@ -299,12 +305,66 @@ public enum DASHEngine {
             return
         }
 
+        try await downloadSegments(
+            representation: rep,
+            destination: destination,
+            connections: connections,
+            fetchData: { url in try await client.fetchData(url: url, headers: headers).0 },
+            onProgress: onProgress
+        )
+    }
+
+    /// Validates which leading segments may be concatenated when some segments returned HTTP 404.
+    /// Trailing 404s are accepted only when:
+    /// 1. The representation's segment count was estimated from presentation duration (not explicitly declared),
+    /// 2. The 404s form a contiguous tail through the final segment with no interior gaps, and
+    /// 3. At least one non-empty media segment precedes the trailing 404 run (never all-404 / init-only).
+    static func resolveSegmentPrefixCount(
+        segmentURLs: [String],
+        missing404: Set<Int>,
+        nonEmptyMedia: Set<Int>,
+        allowsTrailing404: Bool
+    ) throws -> Int {
+        let total = segmentURLs.count
+        if missing404.isEmpty {
+            return total
+        }
+        guard let firstMissing = missing404.min(), firstMissing >= 0, firstMissing < total else {
+            return total
+        }
+        guard allowsTrailing404 else {
+            throw HTTPError.status(404, segmentURLs[firstMissing])
+        }
+        // Reject all-404 / init-only streams: at least one non-empty media segment must precede the tail.
+        guard firstMissing > 0, (0..<firstMissing).contains(where: { nonEmptyMedia.contains($0) }) else {
+            throw HTTPError.status(404, segmentURLs[firstMissing])
+        }
+        // Reject interior/mid-track 404s: every index from firstMissing to the end must be 404.
+        let expectedTail = Set(firstMissing..<total)
+        guard missing404 == expectedTail else {
+            throw HTTPError.status(404, segmentURLs[firstMissing])
+        }
+        return firstMissing
+    }
+
+    static func downloadSegments(
+        representation rep: DASHRepresentation,
+        destination: URL,
+        connections: Int = 8,
+        fetchData: @escaping @Sendable (String) async throws -> Data,
+        onProgress: (@Sendable (Int64, Int64, Double) -> Void)? = nil
+    ) async throws {
+        let segs = rep.segmentURLs
+        guard !segs.isEmpty else {
+            throw HTTPError.badURL(rep.initURL ?? rep.id)
+        }
+
         let workDir = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).dsegs", isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
         var initData: Data?
         if let initU = rep.initURL {
-            initData = try await client.fetchData(url: initU, headers: headers).0
+            initData = try await fetchData(initU)
         }
 
         actor SegProgress {
@@ -326,10 +386,20 @@ public enum DASHEngine {
             init(_ n: Int) { self.n = n }
             func next() -> Int? { guard i < n else { return nil }; defer { i += 1 }; return i }
         }
+        actor SegmentOutcomes {
+            var missing404: Set<Int> = []
+            var nonEmptyMedia: Set<Int> = []
+            func record404(_ idx: Int) { missing404.insert(idx) }
+            func recordMedia(_ idx: Int) { nonEmptyMedia.insert(idx) }
+            func snapshot() -> (missing404: Set<Int>, nonEmptyMedia: Set<Int>) {
+                (missing404, nonEmptyMedia)
+            }
+        }
 
-        let segs = rep.segmentURLs
         let prog = SegProgress(segs.count)
         let cur = Cursor(segs.count)
+        let outcomes = SegmentOutcomes()
+        let allowsTrailing404 = rep.hasEstimatedSegmentCount
         let workers = max(1, min(16, connections))
 
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -340,12 +410,25 @@ public enum DASHEngine {
                         let f = workDir.appendingPathComponent(String(format: "%06d.m4s", idx))
                         if let attrs = try? FileManager.default.attributesOfItem(atPath: f.path),
                            let sz = attrs[.size] as? Int64, sz > 0 {
+                            await outcomes.recordMedia(idx)
                             let (b, est, frac) = await prog.record(sz)
                             onProgress?(b, est, frac)
                             continue
                         }
-                        let (d, _) = try await client.fetchData(url: segs[idx], headers: headers)
+                        let d: Data
+                        do {
+                            d = try await fetchData(segs[idx])
+                        } catch let HTTPError.status(code, _) where code == 404 && allowsTrailing404 {
+                            // Duration-estimated SegmentTemplates can overshoot a shorter track
+                            // (e.g. audio shorter than mediaPresentationDuration). Record the 404
+                            // and verify after waitForAll that it is a valid trailing run.
+                            await outcomes.record404(idx)
+                            continue
+                        }
                         try d.write(to: f, options: .atomic)
+                        if !d.isEmpty {
+                            await outcomes.recordMedia(idx)
+                        }
                         let (b, est, frac) = await prog.record(Int64(d.count))
                         onProgress?(b, est, frac)
                     }
@@ -354,11 +437,19 @@ public enum DASHEngine {
             try await group.waitForAll()
         }
 
+        let snap = await outcomes.snapshot()
+        let validCount = try resolveSegmentPrefixCount(
+            segmentURLs: segs,
+            missing404: snap.missing404,
+            nonEmptyMedia: snap.nonEmptyMedia,
+            allowsTrailing404: allowsTrailing404
+        )
+
         let partOut = destination.appendingPathExtension("part")
         FileManager.default.createFile(atPath: partOut.path, contents: nil)
         let fh = try FileHandle(forWritingTo: partOut)
         if let initData { try fh.write(contentsOf: initData) }
-        for idx in 0..<segs.count {
+        for idx in 0..<validCount {
             let f = workDir.appendingPathComponent(String(format: "%06d.m4s", idx))
             try fh.write(contentsOf: try Data(contentsOf: f))
         }

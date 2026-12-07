@@ -46,6 +46,29 @@ private func makeTimelineMPD(segmentCount: Int) -> Data {
     return Data(xml.utf8)
 }
 
+private func makeLastSegmentNumberMPD() -> Data {
+    let xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT20S">
+      <Period>
+        <AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">
+          <SupplementalProperty schemeIdUri="http://dashif.org/guidelines/last-segment-number" value="3"/>
+          <SegmentTemplate timescale="1" duration="4" startNumber="1" initialization="init.mp4" media="a-seg-$Number$.m4s"/>
+          <Representation id="audio-sup" bandwidth="128000"/>
+          <Representation id="audio-ess-override" bandwidth="192000">
+            <EssentialProperty schemeIdUri="http://dashif.org/guidelines/last-segment-number" value="2"/>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+          <SegmentTemplate timescale="1" duration="4" startNumber="1" initialization="init.mp4" media="v-seg-$Number$.m4s"/>
+          <Representation id="video-est" bandwidth="1500000" width="1280" height="720"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>
+    """
+    return Data(xml.utf8)
+}
+
 private func withTempDir(_ body: (URL) async throws -> Void) async {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("ubit-dash-tail404-\(UUID().uuidString)", isDirectory: true)
@@ -74,7 +97,24 @@ struct DashTail404Tests {
         expect(timelineReps.first?.segmentURLs.count == 4, "timeline MPD enumerated 4 segments")
         expect(timelineReps.first?.hasEstimatedSegmentCount == false, "timeline MPD marks hasEstimatedSegmentCount=false")
 
-        guard let estRep = estReps.first, let timelineRep = timelineReps.first else {
+        // 1b. MPD parsing honors DASH-IF last-segment-number (SupplementalProperty & EssentialProperty)
+        let lastSegReps = DASHEngine.parseMPD(data: makeLastSegmentNumberMPD(), baseURL: baseURL)
+        expect(lastSegReps.count == 3, "last-segment-number MPD parsed 3 representations")
+        let supRep = lastSegReps.first { $0.id == "audio-sup" }
+        let essRep = lastSegReps.first { $0.id == "audio-ess-override" }
+        let siblingEstRep = lastSegReps.first { $0.id == "video-est" }
+        expect(supRep?.segmentURLs.count == 3, "SupplementalProperty last-segment-number=3 yields exact 3 segments")
+        expect(supRep?.hasEstimatedSegmentCount == false, "SupplementalProperty last-segment-number sets hasEstimatedSegmentCount=false")
+        expect(essRep?.segmentURLs.count == 2, "Representation EssentialProperty last-segment-number=2 overrides AdaptationSet to 2 segments")
+        expect(essRep?.hasEstimatedSegmentCount == false, "EssentialProperty last-segment-number sets hasEstimatedSegmentCount=false")
+        expect(siblingEstRep?.segmentURLs.count == 5, "sibling AdaptationSet without last-segment-number estimates 5 segments")
+        expect(siblingEstRep?.hasEstimatedSegmentCount == true, "sibling AdaptationSet keeps hasEstimatedSegmentCount=true (no state leak)")
+
+        guard let estRep = estReps.first,
+              let timelineRep = timelineReps.first,
+              let declaredSupRep = supRep,
+              let declaredEssRep = essRep
+        else {
             fputs("FAIL: missing parsed representations\n", stderr)
             exit(1)
         }
@@ -127,7 +167,7 @@ struct DashTail404Tests {
             }
         }
 
-        // 4. Interior / mid-track 404 (seg 2 fails, seg 3..5 succeed) -> MUST fail loudly
+        // 4. Interior / mid-track 404 (seg 3 fails, others succeed) -> MUST fail loudly
         await withTempDir { dir in
             let dest = dir.appendingPathComponent("audio-mid404.m4a")
             do {
@@ -197,7 +237,48 @@ struct DashTail404Tests {
             expect(!FileManager.default.fileExists(atPath: dest.path), "all-404 stream never publishes init-only output")
         }
 
-        // 7. Zero-byte preceding segment + tail-404 -> MUST fail (no valid media preceded tail)
+        // 7. All empty 2xx media segments (zero 404s) -> MUST fail and NEVER publish init-only output
+        await withTempDir { dir in
+            let dest = dir.appendingPathComponent("audio-all-empty-2xx.m4a")
+            do {
+                try await DASHEngine.downloadSegments(
+                    representation: estRep,
+                    destination: dest,
+                    connections: 4,
+                    fetchData: { url in
+                        if url.hasSuffix("init.mp4") { return initBytes }
+                        return Data()
+                    }
+                )
+                expect(false, "all-empty 2xx stream must fail")
+            } catch let err as NSError {
+                expect(err.domain == "DASHEngine" && err.code == 204, "all-empty 2xx stream throws DASHEngine 204 error")
+            }
+            expect(!FileManager.default.fileExists(atPath: dest.path), "all-empty 2xx stream never publishes init-only output")
+        }
+
+        // 8. Mid-track empty 2xx segment (zero 404s) -> MUST fail loudly
+        await withTempDir { dir in
+            let dest = dir.appendingPathComponent("audio-mid-empty-2xx.m4a")
+            do {
+                try await DASHEngine.downloadSegments(
+                    representation: estRep,
+                    destination: dest,
+                    connections: 4,
+                    fetchData: { url in
+                        if url.hasSuffix("init.mp4") { return initBytes }
+                        if url.hasSuffix("seg-2.m4s") { return Data() }
+                        return segPayload(1)
+                    }
+                )
+                expect(false, "mid-track empty 2xx segment must fail")
+            } catch let err as NSError {
+                expect(err.domain == "DASHEngine" && err.code == 204, "mid-track empty 2xx segment throws DASHEngine 204 error")
+            }
+            expect(!FileManager.default.fileExists(atPath: dest.path), "mid-track empty 2xx segment publishes no output")
+        }
+
+        // 9. Zero-byte preceding 2xx segment + tail-404 -> MUST fail (empty 2xx is not valid media)
         await withTempDir { dir in
             let dest = dir.appendingPathComponent("audio-empty-prefix.m4a")
             do {
@@ -212,15 +293,13 @@ struct DashTail404Tests {
                     }
                 )
                 expect(false, "zero-byte prefix + tail-404 must fail")
-            } catch let HTTPError.status(code, _) {
-                expect(code == 404, "zero-byte prefix + tail-404 throws 404")
-            } catch {
-                expect(false, "zero-byte prefix + tail-404 threw unexpected error: \(error)")
+            } catch let err as NSError {
+                expect(err.domain == "DASHEngine" && err.code == 204, "zero-byte prefix + tail-404 rejects empty 2xx prefix")
             }
             expect(!FileManager.default.fileExists(atPath: dest.path), "zero-byte prefix + tail-404 never publishes output")
         }
 
-        // 8. Explicit fixed segment count (SegmentTimeline) with trailing 404 -> MUST fail loudly
+        // 10. Explicit fixed segment count (SegmentTimeline) with trailing 404 -> MUST fail loudly
         await withTempDir { dir in
             let dest = dir.appendingPathComponent("video-timeline-tail404.mp4")
             do {
@@ -243,7 +322,72 @@ struct DashTail404Tests {
             expect(!FileManager.default.fileExists(atPath: dest.path), "explicit SegmentTimeline trailing 404 publishes no output")
         }
 
-        // 9. Non-404 error (HTTP 500) on trailing segment -> MUST fail loudly even on duration-estimated MPD
+        // 11. Explicit DASH-IF last-segment-number (SupplementalProperty): missing declared last segment MUST fail
+        await withTempDir { dir in
+            let dest = dir.appendingPathComponent("audio-lastseg-missing.m4a")
+            do {
+                try await DASHEngine.downloadSegments(
+                    representation: declaredSupRep,
+                    destination: dest,
+                    connections: 4,
+                    fetchData: { url in
+                        if url.hasSuffix("init.mp4") { return initBytes }
+                        if url.hasSuffix("a-seg-3.m4s") { throw HTTPError.status(404, url) }
+                        return segPayload(1)
+                    }
+                )
+                expect(false, "missing DASH-IF declared last segment must fail")
+            } catch let HTTPError.status(code, badURL) {
+                expect(code == 404 && badURL.hasSuffix("a-seg-3.m4s"), "missing DASH-IF SupplementalProperty last segment throws 404")
+            } catch {
+                expect(false, "missing DASH-IF SupplementalProperty last segment threw unexpected error: \(error)")
+            }
+            expect(!FileManager.default.fileExists(atPath: dest.path), "missing DASH-IF last segment publishes no output")
+        }
+
+        // 12. Explicit DASH-IF last-segment-number (EssentialProperty override): missing declared last segment MUST fail, complete succeeds
+        await withTempDir { dir in
+            let failDest = dir.appendingPathComponent("audio-ess-missing.m4a")
+            do {
+                try await DASHEngine.downloadSegments(
+                    representation: declaredEssRep,
+                    destination: failDest,
+                    connections: 2,
+                    fetchData: { url in
+                        if url.hasSuffix("init.mp4") { return initBytes }
+                        if url.hasSuffix("a-seg-2.m4s") { throw HTTPError.status(404, url) }
+                        return segPayload(1)
+                    }
+                )
+                expect(false, "missing EssentialProperty last segment must fail")
+            } catch let HTTPError.status(code, badURL) {
+                expect(code == 404 && badURL.hasSuffix("a-seg-2.m4s"), "missing DASH-IF EssentialProperty last segment throws 404")
+            } catch {
+                expect(false, "missing DASH-IF EssentialProperty last segment threw unexpected error: \(error)")
+            }
+            expect(!FileManager.default.fileExists(atPath: failDest.path), "missing EssentialProperty last segment publishes no output")
+
+            let okDest = dir.appendingPathComponent("audio-ess-ok.m4a")
+            do {
+                try await DASHEngine.downloadSegments(
+                    representation: declaredEssRep,
+                    destination: okDest,
+                    connections: 2,
+                    fetchData: { url in
+                        if url.hasSuffix("init.mp4") { return initBytes }
+                        if url.hasSuffix("a-seg-1.m4s") { return segPayload(1) }
+                        if url.hasSuffix("a-seg-2.m4s") { return segPayload(2) }
+                        throw HTTPError.status(404, url)
+                    }
+                )
+                let written = try Data(contentsOf: okDest)
+                expect(written == initBytes + segPayload(1) + segPayload(2), "complete DASH-IF EssentialProperty download succeeds with exact output")
+            } catch {
+                expect(false, "complete DASH-IF EssentialProperty download should succeed, got error: \(error)")
+            }
+        }
+
+        // 13. Non-404 error (HTTP 500) on trailing segment -> MUST fail loudly even on duration-estimated MPD
         await withTempDir { dir in
             let dest = dir.appendingPathComponent("audio-tail500.m4a")
             do {
@@ -266,7 +410,7 @@ struct DashTail404Tests {
             expect(!FileManager.default.fileExists(atPath: dest.path), "trailing HTTP 500 publishes no output")
         }
 
-        // 10. Normal complete download (explicit SegmentTimeline, zero 404s) -> succeeds
+        // 14. Normal complete download (explicit SegmentTimeline, zero 404s) -> succeeds
         await withTempDir { dir in
             let dest = dir.appendingPathComponent("video-complete.mp4")
             do {

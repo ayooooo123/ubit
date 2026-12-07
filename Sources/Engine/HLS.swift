@@ -439,7 +439,23 @@ public enum HLSEngine {
             try await group.waitForAll()
         }
 
-        // Concatenate init + segments into destination atomically
+        return try assembleSegments(
+            initData: initData,
+            segments: selected,
+            segWorkDir: segWorkDir,
+            destination: destination
+        )
+    }
+
+    /// Concatenates `initData` and downloaded/cached segments from `segWorkDir` into `destination`,
+    /// stripping any PNG wrapper on read so pre-upgrade cached TS segments are neither left wrapped
+    /// nor misclassified as fMP4.
+    static func assembleSegments(
+        initData: Data?,
+        segments: [HLSVals.Segment],
+        segWorkDir: URL,
+        destination: URL
+    ) throws -> (isFMP4: Bool, duration: Double) {
         let partOut = destination.appendingPathExtension("part")
         FileManager.default.createFile(atPath: partOut.path, contents: nil)
         let fh = try FileHandle(forWritingTo: partOut)
@@ -449,10 +465,10 @@ public enum HLSEngine {
             firstBytes = initData.prefix(16)
         }
         var totalDur: Double = 0
-        for pos in 0..<selected.count {
-            totalDur += selected[pos].duration
+        for pos in 0..<segments.count {
+            totalDur += segments[pos].duration
             let segFile = segWorkDir.appendingPathComponent(String(format: "%06d.seg", pos))
-            let d = try Data(contentsOf: segFile)
+            let d = stripPNGPrefix(try Data(contentsOf: segFile))
             if firstBytes.isEmpty { firstBytes = d.prefix(16) }
             try fh.write(contentsOf: d)
         }
@@ -543,11 +559,24 @@ public enum HLSEngine {
         return (isFMP4, recordedSec)
     }
 
+    /// Computes IEEE 802.3 CRC-32 (PNG chunk CRC over `type + data`).
+    private static func pngCRC32(_ buf: UnsafeRawBufferPointer, start: Int, length: Int) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for i in start..<(start + length) {
+            crc ^= UInt32(buf[i])
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : (crc >> 1)
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
     /// Strips a leading PNG wrapper prepended to an MPEG-TS segment by some HLS relays.
     /// Validates the full 8-byte PNG signature, walks PNG chunks (`length + type + data + CRC`)
-    /// with strict bounds checks through a zero-length `IEND` chunk, and verifies the trailing
-    /// payload starts at a valid 188-byte MPEG-TS boundary (`0x47` sync byte across packet
-    /// boundaries, minimum one 188-byte packet). Non-PNG or malformed inputs are returned untouched.
+    /// with strict bounds and CRC-32 checks from a 13-byte `IHDR` through a zero-length `IEND`
+    /// chunk, and verifies the trailing payload consists solely of complete 188-byte MPEG-TS
+    /// packets (`payload.count >= 188 && payload.count % 188 == 0`, `0x47` sync byte at every
+    /// packet boundary). Non-PNG or malformed inputs are returned untouched.
     static func stripPNGPrefix(_ data: Data) -> Data {
         let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         let tsPacketSize = 188
@@ -596,6 +625,15 @@ public enum HLSEngine {
                     sawIHDR = true
                 }
 
+                let crcOffset = offset + 8 + chunkLen
+                let storedCRC = (UInt32(buf[crcOffset]) << 24)
+                    | (UInt32(buf[crcOffset + 1]) << 16)
+                    | (UInt32(buf[crcOffset + 2]) << 8)
+                    | UInt32(buf[crcOffset + 3])
+                guard pngCRC32(buf, start: offset + 4, length: 4 + chunkLen) == storedCRC else {
+                    return nil
+                }
+
                 offset += 12 + chunkLen
 
                 if t0 == 0x49 && t1 == 0x45 && t2 == 0x4E && t3 == 0x44 {
@@ -607,7 +645,7 @@ public enum HLSEngine {
 
             guard foundIEND else { return nil }
             let payloadLen = count - offset
-            guard payloadLen >= tsPacketSize else { return nil }
+            guard payloadLen >= tsPacketSize, payloadLen % tsPacketSize == 0 else { return nil }
 
             var pos = offset
             while pos < count {

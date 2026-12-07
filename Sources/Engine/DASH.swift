@@ -23,12 +23,14 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
     var mediaDuration: Double?
     var representations: [DASHRepresentation] = []
 
-    // Current AdaptationSet state
+    // Current Period / AdaptationSet state
+    private var periodLastSegmentNumber: Int?
     private var adaptMime = ""
     private var adaptCodecs: String?
     private var adaptBaseURL: URL?
     private var adaptTemplate: [String: String]?
     private var adaptTimeline: [(t: Int64?, d: Int64, r: Int)] = []
+    private var adaptLastSegmentNumber: Int?
 
     // Current Representation state
     private var inRep = false
@@ -40,6 +42,7 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
     private var repTemplate: [String: String]?
     private var repTimeline: [(t: Int64?, d: Int64, r: Int)] = []
     private var repInitSourceURL: String?
+    private var repLastSegmentNumber: Int?
     private var stack: [String] = []
 
     init(baseURL: URL) {
@@ -56,12 +59,15 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
             if let dur = attributeDict["mediaPresentationDuration"] {
                 mediaDuration = Self.parseISODuration(dur)
             }
+        case "Period":
+            periodLastSegmentNumber = nil
         case "AdaptationSet":
             adaptMime = attributeDict["mimeType"] ?? attributeDict["contentType"] ?? ""
             adaptCodecs = attributeDict["codecs"]
             adaptBaseURL = nil
             adaptTemplate = nil
             adaptTimeline = []
+            adaptLastSegmentNumber = nil
         case "Representation":
             inRep = true
             repAttrs = attributeDict
@@ -69,6 +75,7 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
             repTemplate = nil
             repTimeline = []
             repInitSourceURL = nil
+            repLastSegmentNumber = nil
         case "BaseURL":
             inBaseURL = true
             repBaseURLText = ""
@@ -78,6 +85,18 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
         case "Initialization":
             if let src = attributeDict["sourceURL"] {
                 repInitSourceURL = src
+            }
+        case "SupplementalProperty", "EssentialProperty":
+            if attributeDict["schemeIdUri"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "http://dashif.org/guidelines/last-segment-number",
+               let rawVal = attributeDict["value"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let lastNum = Int(rawVal) {
+                if inRep {
+                    repLastSegmentNumber = lastNum
+                } else if stack.contains("AdaptationSet") {
+                    adaptLastSegmentNumber = lastNum
+                } else if stack.contains("Period") {
+                    periodLastSegmentNumber = lastNum
+                }
             }
         case "S":
             let t = attributeDict["t"].flatMap(Int64.init)
@@ -114,6 +133,10 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
         } else if name == "Representation" {
             inRep = false
             finalizeRepresentation()
+        } else if name == "AdaptationSet" {
+            adaptLastSegmentNumber = nil
+        } else if name == "Period" {
+            periodLastSegmentNumber = nil
         }
     }
 
@@ -149,6 +172,7 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
             if let mediaTpl = tpl["media"] {
                 let startNum = tpl["startNumber"].flatMap(Int.init) ?? 1
                 let timescale = tpl["timescale"].flatMap(Double.init) ?? 1.0
+                let explicitLastSegNum = repLastSegmentNumber ?? adaptLastSegmentNumber ?? periodLastSegmentNumber
                 if !timeline.isEmpty {
                     var curTime: Int64 = 0
                     var num = startNum
@@ -162,6 +186,17 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
                             curTime += entry.d
                             num += 1
                         }
+                    }
+                } else if let lastNum = explicitLastSegNum, lastNum >= startNum {
+                    // Explicit DASH-IF last-segment-number declares the exact segment range;
+                    // keep hasEstimatedSegmentCount = false so a missing declared tail fails loudly.
+                    let durAttr = tpl["duration"].flatMap(Double.init)
+                    let count = lastNum - startNum + 1
+                    for i in 0..<count {
+                        let timeVal = durAttr.map { Int64(Double(i) * $0) }
+                        let filled = Self.fillTemplate(mediaTpl, repID: repID, bandwidth: bw, number: startNum + i, time: timeVal)
+                        let abs = URL(string: filled, relativeTo: resolvedRepBase)?.absoluteURL.absoluteString ?? filled
+                        segs.append(abs)
                     }
                 } else if let durAttr = tpl["duration"].flatMap(Double.init), durAttr > 0, let totalDur = mediaDuration {
                     hasEstimatedSegmentCount = true
@@ -314,11 +349,12 @@ public enum DASHEngine {
         )
     }
 
-    /// Validates which leading segments may be concatenated when some segments returned HTTP 404.
+    /// Validates which leading segments may be concatenated after fetching.
+    /// Rejects any empty 2xx media segment (preventing init-only output even when zero 404s occur).
     /// Trailing 404s are accepted only when:
     /// 1. The representation's segment count was estimated from presentation duration (not explicitly declared),
     /// 2. The 404s form a contiguous tail through the final segment with no interior gaps, and
-    /// 3. At least one non-empty media segment precedes the trailing 404 run (never all-404 / init-only).
+    /// 3. At least one valid non-empty media segment precedes the trailing 404 run (and every preceding segment is non-empty).
     static func resolveSegmentPrefixCount(
         segmentURLs: [String],
         missing404: Set<Int>,
@@ -326,7 +362,21 @@ public enum DASHEngine {
         allowsTrailing404: Bool
     ) throws -> Int {
         let total = segmentURLs.count
+        guard total > 0 else {
+            throw NSError(
+                domain: "DASHEngine",
+                code: 204,
+                userInfo: [NSLocalizedDescriptionKey: "DASH representation has no media segments"]
+            )
+        }
         if missing404.isEmpty {
+            if let firstEmpty = (0..<total).first(where: { !nonEmptyMedia.contains($0) }) {
+                throw NSError(
+                    domain: "DASHEngine",
+                    code: 204,
+                    userInfo: [NSLocalizedDescriptionKey: "Empty DASH media segment at \(segmentURLs[firstEmpty])"]
+                )
+            }
             return total
         }
         guard let firstMissing = missing404.min(), firstMissing >= 0, firstMissing < total else {
@@ -335,14 +385,22 @@ public enum DASHEngine {
         guard allowsTrailing404 else {
             throw HTTPError.status(404, segmentURLs[firstMissing])
         }
-        // Reject all-404 / init-only streams: at least one non-empty media segment must precede the tail.
-        guard firstMissing > 0, (0..<firstMissing).contains(where: { nonEmptyMedia.contains($0) }) else {
-            throw HTTPError.status(404, segmentURLs[firstMissing])
-        }
         // Reject interior/mid-track 404s: every index from firstMissing to the end must be 404.
         let expectedTail = Set(firstMissing..<total)
         guard missing404 == expectedTail else {
             throw HTTPError.status(404, segmentURLs[firstMissing])
+        }
+        // Reject all-404 / init-only streams: at least one non-empty media segment must precede the tail,
+        // and no preceding segment may be an empty 2xx response.
+        guard firstMissing > 0 else {
+            throw HTTPError.status(404, segmentURLs[firstMissing])
+        }
+        if let firstEmpty = (0..<firstMissing).first(where: { !nonEmptyMedia.contains($0) }) {
+            throw NSError(
+                domain: "DASHEngine",
+                code: 204,
+                userInfo: [NSLocalizedDescriptionKey: "Empty DASH media segment at \(segmentURLs[firstEmpty])"]
+            )
         }
         return firstMissing
     }
@@ -425,12 +483,12 @@ public enum DASHEngine {
                             await outcomes.record404(idx)
                             continue
                         }
-                        try d.write(to: f, options: .atomic)
                         if !d.isEmpty {
+                            try d.write(to: f, options: .atomic)
                             await outcomes.recordMedia(idx)
+                            let (b, est, frac) = await prog.record(Int64(d.count))
+                            onProgress?(b, est, frac)
                         }
-                        let (b, est, frac) = await prog.record(Int64(d.count))
-                        onProgress?(b, est, frac)
                     }
                 }
             }

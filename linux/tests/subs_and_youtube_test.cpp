@@ -1173,6 +1173,43 @@ int main() {
             ++passed_cases;
         }
 
+        {
+            fs::path recovery_fail_dir = tmp / "yt-recovery-fail";
+            fs::create_directories(recovery_fail_dir, ec);
+            YouTubeSession session;
+            session.visitor_data = "CgtCACHED";
+            session.last_client = "ANDROID";
+            save_youtube_session(recovery_fail_dir, session);
+
+            int calls = 0;
+            int fresh_calls = 0;
+            std::string first_message;
+            bool threw = false;
+            try {
+                YouTubeExtractor::run_with_session_recovery(
+                    session, recovery_fail_dir,
+                    [&](const std::string&) -> MediaInfo {
+                        ++calls;
+                        if (calls == 1) throw std::runtime_error("first failure");
+                        throw std::runtime_error("second failure");
+                    },
+                    [&]() -> std::string { ++fresh_calls; return "CgtFRESH"; }
+                );
+            } catch (const std::exception& e) {
+                threw = true;
+                first_message = e.what();
+            }
+            assert(threw);
+            assert(calls == 2 && fresh_calls == 1);
+            assert(first_message == "first failure");
+            assert(session.visitor_data == "CgtCACHED");
+            YouTubeSession saved = load_youtube_session(recovery_fail_dir);
+            assert(saved.visitor_data == "CgtCACHED");
+            assert(saved.last_client == "ANDROID");
+            fs::remove_all(recovery_fail_dir, ec);
+            ++passed_cases;
+        }
+
         fs::remove_all(tmp, ec);
         ++passed_cases;
     }

@@ -2806,7 +2806,8 @@ public:
     }
 
     // One retry with a fresh visitor if the player ladder fails and the session
-    // had one cached. A terminal rate limit is not retried.
+    // had one cached. The fresh visitor stays in memory; the saved session is
+    // replaced only when the retry succeeds. A terminal rate limit is not retried.
     template <typename AttemptFn, typename FreshVisitorFn>
     static MediaInfo run_with_session_recovery(
         YouTubeSession& session,
@@ -2818,16 +2819,21 @@ public:
             return attempt(session.visitor_data);
         } catch (const RateLimitException&) {
             throw;
-        } catch (const std::exception&) {
-            session.visitor_data.clear();
-            save_youtube_session(config_dir, session);
+        } catch (...) {
+            std::exception_ptr first = std::current_exception();
+            std::string original = session.visitor_data;
+            if (original.empty()) std::rethrow_exception(first);
             std::string fresh;
             try { fresh = fresh_visitor(); } catch (...) {}
-            if (!fresh.empty()) {
-                session.visitor_data = fresh;
-                save_youtube_session(config_dir, session);
+            session.visitor_data = fresh;
+            try {
+                MediaInfo info = attempt(session.visitor_data);
+                if (fresh != original) save_youtube_session(config_dir, session);
+                return info;
+            } catch (...) {
+                session.visitor_data = original;
+                std::rethrow_exception(first);
             }
-            return attempt(session.visitor_data);
         }
     }
 

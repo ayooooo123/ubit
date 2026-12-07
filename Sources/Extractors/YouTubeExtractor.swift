@@ -341,12 +341,13 @@ public struct YouTubeExtractor: SiteExtractor {
         let cachedVisitor = session.visitorData.isEmpty ? nil : session.visitorData
         do {
             return try await attempt(cachedVisitor: cachedVisitor)
-        } catch {
-            guard cachedVisitor != nil, !Self.isRateLimitError(error) else { throw error }
-            var cleared = session
-            cleared.visitorData = ""
-            YouTubeSessionStore.save(cleared, to: AppPaths.appSupportDir)
-            return try await attempt(cachedVisitor: nil)
+        } catch let firstError {
+            guard cachedVisitor != nil, !Self.isRateLimitError(firstError) else { throw firstError }
+            do {
+                return try await attempt(cachedVisitor: nil)
+            } catch {
+                throw firstError
+            }
         }
     }
 

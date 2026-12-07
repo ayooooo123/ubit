@@ -23,14 +23,19 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
     var mediaDuration: Double?
     var representations: [DASHRepresentation] = []
 
+    private enum LastSegmentDecl {
+        case valid(Int)
+        case invalid
+    }
+
     // Current Period / AdaptationSet state
-    private var periodLastSegmentNumber: Int?
+    private var periodLastSegmentNumber: LastSegmentDecl?
     private var adaptMime = ""
     private var adaptCodecs: String?
     private var adaptBaseURL: URL?
     private var adaptTemplate: [String: String]?
     private var adaptTimeline: [(t: Int64?, d: Int64, r: Int)] = []
-    private var adaptLastSegmentNumber: Int?
+    private var adaptLastSegmentNumber: LastSegmentDecl?
 
     // Current Representation state
     private var inRep = false
@@ -42,7 +47,7 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
     private var repTemplate: [String: String]?
     private var repTimeline: [(t: Int64?, d: Int64, r: Int)] = []
     private var repInitSourceURL: String?
-    private var repLastSegmentNumber: Int?
+    private var repLastSegmentNumber: LastSegmentDecl?
     private var stack: [String] = []
 
     init(baseURL: URL) {
@@ -87,15 +92,23 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
                 repInitSourceURL = src
             }
         case "SupplementalProperty", "EssentialProperty":
-            if attributeDict["schemeIdUri"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "http://dashif.org/guidelines/last-segment-number",
-               let rawVal = attributeDict["value"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let lastNum = Int(rawVal) {
+            if attributeDict["schemeIdUri"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "http://dashif.org/guidelines/last-segment-number" {
+                let decl: LastSegmentDecl
+                if let rawVal = attributeDict["value"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawVal.isEmpty,
+                   rawVal.allSatisfy({ $0.isASCII && $0.isNumber }),
+                   let lastNum = Int(rawVal),
+                   lastNum >= 0 {
+                    decl = .valid(lastNum)
+                } else {
+                    decl = .invalid
+                }
                 if inRep {
-                    repLastSegmentNumber = lastNum
+                    repLastSegmentNumber = decl
                 } else if stack.contains("AdaptationSet") {
-                    adaptLastSegmentNumber = lastNum
+                    adaptLastSegmentNumber = decl
                 } else if stack.contains("Period") {
-                    periodLastSegmentNumber = lastNum
+                    periodLastSegmentNumber = decl
                 }
             }
         case "S":
@@ -172,7 +185,7 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
             if let mediaTpl = tpl["media"] {
                 let startNum = tpl["startNumber"].flatMap(Int.init) ?? 1
                 let timescale = tpl["timescale"].flatMap(Double.init) ?? 1.0
-                let explicitLastSegNum = repLastSegmentNumber ?? adaptLastSegmentNumber ?? periodLastSegmentNumber
+                let explicitLastSegDecl = repLastSegmentNumber ?? adaptLastSegmentNumber ?? periodLastSegmentNumber
                 if !timeline.isEmpty {
                     var curTime: Int64 = 0
                     var num = startNum
@@ -187,23 +200,48 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
                             num += 1
                         }
                     }
-                } else if let lastNum = explicitLastSegNum, lastNum >= startNum {
+                } else if let explicitLastSegDecl {
                     // Explicit DASH-IF last-segment-number declares the exact segment range;
-                    // keep hasEstimatedSegmentCount = false so a missing declared tail fails loudly.
-                    let durAttr = tpl["duration"].flatMap(Double.init)
-                    let count = lastNum - startNum + 1
+                    // reject invalid/out-of-bounds/overflowing declarations cleanly and never fall
+                    // back to duration estimation (`hasEstimatedSegmentCount = true`).
+                    guard case .valid(let lastNum) = explicitLastSegDecl,
+                          let count = DASHEngine.explicitSegmentCount(startNumber: startNum, lastSegmentNumber: lastNum) else {
+                        return
+                    }
+                    let durInt64 = tpl["duration"].flatMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    let durDouble = tpl["duration"].flatMap(Double.init)
+                    segs.reserveCapacity(count)
                     for i in 0..<count {
-                        let timeVal = durAttr.map { Int64(Double(i) * $0) }
-                        let filled = Self.fillTemplate(mediaTpl, repID: repID, bandwidth: bw, number: startNum + i, time: timeVal)
+                        let (segNum, numOverflow) = startNum.addingReportingOverflow(i)
+                        guard !numOverflow else { return }
+                        var timeVal: Int64?
+                        if let dur = durInt64, dur >= 0 {
+                            let (prod, timeOverflow) = Int64(i).multipliedReportingOverflow(by: dur)
+                            guard !timeOverflow else { return }
+                            timeVal = prod
+                        } else if let dur = durDouble, dur.isFinite, dur >= 0 {
+                            let prod = Double(i) * dur
+                            guard prod.isFinite, prod >= 0, prod < Double(Int64.max) else { return }
+                            timeVal = Int64(prod)
+                        }
+                        let filled = Self.fillTemplate(mediaTpl, repID: repID, bandwidth: bw, number: segNum, time: timeVal)
                         let abs = URL(string: filled, relativeTo: resolvedRepBase)?.absoluteURL.absoluteString ?? filled
                         segs.append(abs)
                     }
-                } else if let durAttr = tpl["duration"].flatMap(Double.init), durAttr > 0, let totalDur = mediaDuration {
-                    hasEstimatedSegmentCount = true
+                } else if let durAttr = tpl["duration"].flatMap(Double.init), durAttr > 0, timescale > 0, let totalDur = mediaDuration {
                     let segDurSec = durAttr / timescale
-                    let count = max(1, Int(ceil(totalDur / segDurSec)))
+                    let rawCount = ceil(totalDur / segDurSec)
+                    guard rawCount.isFinite, rawCount >= 0, rawCount <= Double(DASHEngine.maxExplicitSegments) else {
+                        return
+                    }
+                    hasEstimatedSegmentCount = true
+                    let count = max(1, Int(rawCount))
                     for i in 0..<count {
-                        let filled = Self.fillTemplate(mediaTpl, repID: repID, bandwidth: bw, number: startNum + i, time: Int64(Double(i) * durAttr))
+                        let (segNum, numOverflow) = startNum.addingReportingOverflow(i)
+                        guard !numOverflow else { return }
+                        let prod = Double(i) * durAttr
+                        guard prod.isFinite, prod >= 0, prod < Double(Int64.max) else { return }
+                        let filled = Self.fillTemplate(mediaTpl, repID: repID, bandwidth: bw, number: segNum, time: Int64(prod))
                         let abs = URL(string: filled, relativeTo: resolvedRepBase)?.absoluteURL.absoluteString ?? filled
                         segs.append(abs)
                     }
@@ -275,6 +313,20 @@ private final class MPDXMLParser: NSObject, XMLParserDelegate {
 }
 
 public enum DASHEngine {
+    /// Maximum segment count expanded from a template/explicit `last-segment-number` declaration
+    /// to prevent memory exhaustion on hostile or malformed manifests.
+    public static let maxExplicitSegments = 100_000
+
+    /// Overflow-safe inclusive segment count (`last - start + 1`) bounded by `maxExplicitSegments`.
+    static func explicitSegmentCount(startNumber: Int, lastSegmentNumber: Int) -> Int? {
+        guard startNumber >= 0, lastSegmentNumber >= startNumber else { return nil }
+        let (diff, diffOverflow) = lastSegmentNumber.subtractingReportingOverflow(startNumber)
+        guard !diffOverflow else { return nil }
+        let (count, addOverflow) = diff.addingReportingOverflow(1)
+        guard !addOverflow, count > 0, count <= maxExplicitSegments else { return nil }
+        return count
+    }
+
     public static func parseMPD(data: Data, baseURL: URL) -> [DASHRepresentation] {
         let delegate = MPDXMLParser(baseURL: baseURL)
         let xml = XMLParser(data: data)

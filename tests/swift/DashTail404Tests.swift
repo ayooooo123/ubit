@@ -69,6 +69,28 @@ private func makeLastSegmentNumberMPD() -> Data {
     return Data(xml.utf8)
 }
 
+private func makeLastSegmentDeclMPD(
+    propTag: String = "SupplementalProperty",
+    startNumber: String = "1",
+    duration: String = "4",
+    valueAttr: String?
+) -> Data {
+    let valPart = valueAttr.map { " value=\"\($0)\"" } ?? ""
+    let xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT20S">
+      <Period>
+        <AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">
+          <\(propTag) schemeIdUri="http://dashif.org/guidelines/last-segment-number"\(valPart)/>
+          <SegmentTemplate timescale="1" duration="\(duration)" startNumber="\(startNumber)" initialization="init.mp4" media="seg-$Number$.m4s"/>
+          <Representation id="audio-decl" bandwidth="128000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>
+    """
+    return Data(xml.utf8)
+}
+
 private func withTempDir(_ body: (URL) async throws -> Void) async {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("ubit-dash-tail404-\(UUID().uuidString)", isDirectory: true)
@@ -109,6 +131,48 @@ struct DashTail404Tests {
         expect(essRep?.hasEstimatedSegmentCount == false, "EssentialProperty last-segment-number sets hasEstimatedSegmentCount=false")
         expect(siblingEstRep?.segmentURLs.count == 5, "sibling AdaptationSet without last-segment-number estimates 5 segments")
         expect(siblingEstRep?.hasEstimatedSegmentCount == true, "sibling AdaptationSet keeps hasEstimatedSegmentCount=true (no state leak)")
+
+        // 1c. Overflow-safe explicitSegmentCount bounds checks
+        expect(DASHEngine.explicitSegmentCount(startNumber: 1, lastSegmentNumber: 3) == 3, "explicitSegmentCount 1..3 == 3")
+        expect(DASHEngine.explicitSegmentCount(startNumber: 0, lastSegmentNumber: 0) == 1, "explicitSegmentCount 0..0 == 1")
+        expect(DASHEngine.explicitSegmentCount(startNumber: 1, lastSegmentNumber: 0) == nil, "explicitSegmentCount rejects last < start")
+        expect(DASHEngine.explicitSegmentCount(startNumber: -1, lastSegmentNumber: 3) == nil, "explicitSegmentCount rejects negative startNumber")
+        expect(DASHEngine.explicitSegmentCount(startNumber: 0, lastSegmentNumber: Int.max) == nil, "explicitSegmentCount rejects Int.max overflow without trapping")
+        expect(DASHEngine.explicitSegmentCount(startNumber: 1, lastSegmentNumber: 1_000_000_000) == nil, "explicitSegmentCount rejects 1B above cap without OOM")
+        expect(DASHEngine.explicitSegmentCount(startNumber: 1, lastSegmentNumber: DASHEngine.maxExplicitSegments) == DASHEngine.maxExplicitSegments, "explicitSegmentCount allows exact maxExplicitSegments cap")
+        expect(DASHEngine.explicitSegmentCount(startNumber: 1, lastSegmentNumber: DASHEngine.maxExplicitSegments + 1) == nil, "explicitSegmentCount rejects maxExplicitSegments + 1")
+
+        // 1d. Invalid/out-of-bounds/overflowing last-segment-number declarations MUST be rejected cleanly
+        //     and NEVER fall back to duration estimation (hasEstimatedSegmentCount = true)
+        let ltStartReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(startNumber: "5", valueAttr: "3"), baseURL: baseURL)
+        expect(ltStartReps.isEmpty, "last-segment-number < startNumber (3 < 5) rejected without estimated fallback")
+
+        let zeroLtOneReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(startNumber: "1", valueAttr: "0"), baseURL: baseURL)
+        expect(zeroLtOneReps.isEmpty, "last-segment-number=0 with startNumber=1 rejected without estimated fallback")
+
+        let int64MaxReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(startNumber: "0", valueAttr: "9223372036854775807"), baseURL: baseURL)
+        expect(int64MaxReps.isEmpty, "Int64.max last-segment-number rejected cleanly without trapping or OOM")
+
+        let superHugeReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(valueAttr: "99999999999999999999999999"), baseURL: baseURL)
+        expect(superHugeReps.isEmpty, "beyond-Int64.max last-segment-number rejected cleanly without estimated fallback")
+
+        let overCapReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(valueAttr: "1000000000"), baseURL: baseURL)
+        expect(overCapReps.isEmpty, "1_000_000_000 last-segment-number above cap rejected cleanly without OOM")
+
+        let nonNumericReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(valueAttr: "not-a-number"), baseURL: baseURL)
+        expect(nonNumericReps.isEmpty, "non-numeric SupplementalProperty last-segment-number rejected without estimated fallback")
+
+        let negativeReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(propTag: "EssentialProperty", valueAttr: "-5"), baseURL: baseURL)
+        expect(negativeReps.isEmpty, "negative EssentialProperty last-segment-number rejected without estimated fallback")
+
+        let emptyValReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(valueAttr: ""), baseURL: baseURL)
+        expect(emptyValReps.isEmpty, "empty last-segment-number value rejected without estimated fallback")
+
+        let missingValReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(valueAttr: nil), baseURL: baseURL)
+        expect(missingValReps.isEmpty, "missing last-segment-number value attribute rejected without estimated fallback")
+
+        let overflowTimeReps = DASHEngine.parseMPD(data: makeLastSegmentDeclMPD(startNumber: "1", duration: "9223372036854775807", valueAttr: "3"), baseURL: baseURL)
+        expect(overflowTimeReps.isEmpty, "overflowing segment timestamp arithmetic rejected cleanly without trapping")
 
         guard let estRep = estReps.first,
               let timelineRep = timelineReps.first,

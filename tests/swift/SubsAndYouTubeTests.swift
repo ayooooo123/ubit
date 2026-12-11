@@ -243,7 +243,7 @@ struct SubsAndYouTubeTests {
                 )
                 expect(false, "expected terminal 429 to throw")
             } catch ExtractorError.rateLimited {
-                expect(callsOn429 == ["ANDROID"], "stopped after first terminal 429 without switching profiles: \(callsOn429)")
+                expect(callsOn429 == ["VISIONOS"], "stopped after first terminal 429 without switching profiles: \(callsOn429)")
             } catch {
                 expect(false, "unexpected error on terminal 429: \(error)")
             }
@@ -288,7 +288,7 @@ struct SubsAndYouTubeTests {
                     )
                     expect(false, "expected media range 429 to throw")
                 } catch ExtractorError.rateLimited {
-                    expect(rangePlayerCalls == ["ANDROID"], "range 429 stopped after 1 player POST without switching profiles: \(rangePlayerCalls)")
+                    expect(rangePlayerCalls == ["VISIONOS"], "range 429 stopped after 1 player POST without switching profiles: \(rangePlayerCalls)")
                     expect(rangeTailCalls == 1, "range 429 stopped after 1 range GET: got \(rangeTailCalls)")
                 } catch {
                     expect(false, "unexpected error on range 429: \(error)")
@@ -320,7 +320,7 @@ struct SubsAndYouTubeTests {
                     )
                     expect(false, "expected HLS 429 (isLive=\(isLiveCase)) to throw")
                 } catch ExtractorError.rateLimited {
-                    expect(hlsPlayerCalls == ["ANDROID"], "HLS 429 (isLive=\(isLiveCase)) stopped before IOS fallback: \(hlsPlayerCalls)")
+                    expect(hlsPlayerCalls == ["VISIONOS"], "HLS 429 (isLive=\(isLiveCase)) stopped before IOS fallback: \(hlsPlayerCalls)")
                     expect(hlsCalls == 1, "HLS 429 (isLive=\(isLiveCase)) made 1 HLS fetch: got \(hlsCalls)")
                 } catch {
                     expect(false, "unexpected error on HLS 429 (isLive=\(isLiveCase)): \(error)")
@@ -355,6 +355,53 @@ struct SubsAndYouTubeTests {
             expect(!preferredInfo.formats.isEmpty, "preferred client returned a format")
             } catch {
                 expect(false, "preferred client test threw: \(error)")
+            }
+
+            // VISIONOS 1.04 request spec matches NewPipe v0.27.1 wire format and appends &cpn= to stream URLs
+            do {
+                let spec = YouTubeExtractor.buildPlayerRequest(
+                    videoID: "VQH8ZTgna3Q",
+                    profile: YouTubeExtractor.visionOSProfile,
+                    visitorData: "CgtVISITOR",
+                    sts: nil,
+                    cpn: "AbCdEfGh12345678",
+                    tParam: "tParam123456"
+                )
+                expect(spec.url == "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=tParam123456&id=VQH8ZTgna3Q", "VISIONOS uses googleapis player URL with t and id")
+                expect(spec.headers["User-Agent"] == "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)", "VISIONOS uses native visionOS UA")
+                expect(spec.headers["X-Goog-Api-Format-Version"] == "2", "VISIONOS sets X-Goog-Api-Format-Version: 2")
+                expect(spec.headers["X-YouTube-Client-Name"] == nil && spec.headers["Origin"] == nil, "VISIONOS omits web/client headers")
+                let clientObj = (spec.body["context"] as? [String: Any])?["client"] as? [String: Any]
+                expect(spec.body["cpn"] as? String == "AbCdEfGh12345678", "VISIONOS sends cpn in body")
+                expect(clientObj?["clientVersion"] as? String == "1.04", "VISIONOS clientVersion 1.04")
+                expect(clientObj?["clientScreen"] as? String == "WATCH", "VISIONOS clientScreen WATCH")
+                expect(clientObj?["platform"] as? String == "MOBILE", "VISIONOS platform MOBILE")
+                expect(clientObj?["osVersion"] as? String == "26.6.0.23O770", "VISIONOS osVersion 26.6.0.23O770")
+                expect(clientObj?["userAgent"] == nil, "VISIONOS omits userAgent inside client JSON")
+                expect(YouTubeExtractor.appendCPN("https://rr1.googlevideo.com/videoplayback?itag=140", cpn: "AbCdEfGh12345678") == "https://rr1.googlevideo.com/videoplayback?itag=140&cpn=AbCdEfGh12345678", "appendCPN appends &cpn=")
+                expect(YouTubeExtractor.appendCPN("https://rr1.googlevideo.com/videoplayback?itag=140&cpn=existing", cpn: "AbCdEfGh12345678") == "https://rr1.googlevideo.com/videoplayback?itag=140&cpn=existing", "appendCPN preserves existing cpn")
+
+                var probedURL = ""
+                let sampleFmt: [String: Any] = ["itag": 140, "url": "https://rr1.googlevideo.com/videoplayback?itag=140", "mimeType": "audio/mp4", "contentLength": "3000000"]
+                let cpnInfo = try await YouTubeExtractor.extractVideoWithDeps(
+                    videoID: "VQH8ZTgna3Q",
+                    subsOnly: false,
+                    fetchWatch: { YouTubeExtractor.WatchContext(visitorData: "CgtVISITOR", playerResponse: nil) },
+                    callPlayer: { _, _, _ in
+                        var resp = makePlayerResp(formats: [sampleFmt])
+                        resp["_ubitCpn"] = "AbCdEfGh12345678"
+                        return resp
+                    },
+                    verifyTail: { url, _, _ in
+                        probedURL = url
+                        return true
+                    },
+                    extractHLS: { _, _ in [] }
+                )
+                expect(probedURL == "https://rr1.googlevideo.com/videoplayback?itag=140&cpn=AbCdEfGh12345678", "tail probe receives URL with cpn")
+                expect(cpnInfo.formats.first?.url == probedURL, "extracted format URL includes cpn")
+            } catch {
+                expect(false, "VISIONOS CPN test threw: \(error)")
             }
 
             // Oversized Retry-After formatting never traps

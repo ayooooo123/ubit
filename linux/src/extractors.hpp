@@ -2,6 +2,7 @@
 #include "mux.hpp"
 #include "youtube_session.hpp"
 #include <functional>
+#include <random>
 
 namespace ubit {
 
@@ -2195,9 +2196,10 @@ struct GenericExtractor {
     }
 };
 
-// MARK: - YouTube Multi-Client Extractor (VISIONOS 1.02 + Watch VISITOR_DATA + Tail-Range Probe + Playlists/Search)
+// MARK: - YouTube Multi-Client Extractor (VISIONOS 1.04 + Watch VISITOR_DATA + Tail-Range Probe + Playlists/Search)
 
 class YouTubeExtractor {
+public:
     struct Profile {
         const char* name;
         const char* version;
@@ -2207,6 +2209,120 @@ class YouTubeExtractor {
         bool cookies;
         int android_sdk = 0;
     };
+
+    struct PlayerRequestSpec {
+        std::string url;
+        std::map<std::string, std::string> headers;
+        Json body;
+        std::string cpn;
+    };
+
+    static Profile visionos_profile_spec() {
+        return {
+            "VISIONOS", "1.04", "101",
+            "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)",
+            {
+                {"clientScreen", "WATCH"},
+                {"platform", "MOBILE"},
+                {"deviceMake", "Apple"},
+                {"deviceModel", "RealityDevice17,1"},
+                {"osName", "visionOS"},
+                {"osVersion", "26.6.0.23O770"}
+            },
+            false
+        };
+    }
+
+    static std::string generate_nonce(size_t len) {
+        static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        std::mt19937_64 rng(
+            (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() ^
+            (uint64_t)std::random_device{}()
+        );
+        std::uniform_int_distribution<size_t> dist(0, sizeof(kAlphabet) - 2);
+        std::string out;
+        out.reserve(len);
+        for (size_t i = 0; i < len; ++i) out.push_back(kAlphabet[dist(rng)]);
+        return out;
+    }
+
+    static std::string append_cpn(const std::string& raw_url, const std::string& cpn) {
+        if (cpn.empty()) return raw_url;
+        if (raw_url.find("?cpn=") != std::string::npos || raw_url.find("&cpn=") != std::string::npos) {
+            return raw_url;
+        }
+        return raw_url + (raw_url.find('?') != std::string::npos ? "&cpn=" : "?cpn=") + cpn;
+    }
+
+    static PlayerRequestSpec build_player_request(
+        const std::string& vid,
+        const Profile& prof,
+        const std::string& visitor_data,
+        const std::string& cpn_override = "",
+        const std::string& t_override = ""
+    ) {
+        const bool is_visionos = std::strcmp(prof.name, "VISIONOS") == 0;
+        const std::string active_cpn = cpn_override.empty() ? generate_nonce(16) : cpn_override;
+        const std::string active_t = t_override.empty() ? generate_nonce(12) : t_override;
+
+        Json c = Json::object();
+        c["clientName"] = prof.name;
+        c["clientVersion"] = prof.version;
+        c["hl"] = "en";
+        c["gl"] = "US";
+        if (is_visionos) {
+            c["utcOffsetMinutes"] = 0;
+        } else {
+            c["userAgent"] = prof.ua;
+        }
+        if (!visitor_data.empty()) c["visitorData"] = visitor_data;
+        if (prof.android_sdk > 0) c["androidSdkVersion"] = prof.android_sdk;
+        for (const auto& [k, v] : prof.extra) c[k] = v;
+
+        Json ctx = Json::object();
+        ctx["client"] = c;
+        if (is_visionos) {
+            Json req_obj = Json::object();
+            req_obj["internalExperimentFlags"] = Json::array();
+            req_obj["useSsl"] = true;
+            ctx["request"] = req_obj;
+            Json user_obj = Json::object();
+            user_obj["lockedSafetyMode"] = false;
+            ctx["user"] = user_obj;
+        }
+
+        Json body = Json::object();
+        body["videoId"] = vid;
+        body["context"] = ctx;
+        body["contentCheckOk"] = true;
+        body["racyCheckOk"] = true;
+        if (is_visionos) body["cpn"] = active_cpn;
+
+        PlayerRequestSpec spec;
+        spec.cpn = active_cpn;
+        spec.body = std::move(body);
+        if (is_visionos) {
+            spec.url = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=" + active_t + "&id=" + vid;
+            spec.headers = {
+                {"Content-Type", "application/json"},
+                {"User-Agent", prof.ua},
+                {"X-Goog-Api-Format-Version", "2"}
+            };
+        } else {
+            spec.url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+            spec.headers = {
+                {"Content-Type", "application/json"},
+                {"User-Agent", prof.ua},
+                {"X-YouTube-Client-Name", prof.id_hdr},
+                {"X-YouTube-Client-Version", prof.version},
+                {"Origin", "https://www.youtube.com"}
+            };
+            if (!visitor_data.empty()) spec.headers["X-Goog-Visitor-Id"] = visitor_data;
+        }
+        return spec;
+    }
+
+private:
 
     static std::string extract_vid(const ParsedURL& u) {
         if (strutil::host_matches(u, {"youtu.be"})) {
@@ -2255,32 +2371,50 @@ public:
     };
 
 private:
+    static std::string fetch_visionos_visitor_id(const HTTPClient& client) {
+        try {
+            const Profile prof = visionos_profile_spec();
+            Json c = Json::object();
+            c["clientName"] = prof.name;
+            c["clientVersion"] = prof.version;
+            c["hl"] = "en";
+            c["gl"] = "US";
+            c["utcOffsetMinutes"] = 0;
+            for (const auto& [k, v] : prof.extra) c[k] = v;
+            Json req_obj = Json::object();
+            req_obj["internalExperimentFlags"] = Json::array();
+            req_obj["useSsl"] = true;
+            Json user_obj = Json::object();
+            user_obj["lockedSafetyMode"] = false;
+            Json ctx = Json::object();
+            ctx["client"] = c;
+            ctx["request"] = req_obj;
+            ctx["user"] = user_obj;
+            Json body = Json::object();
+            body["context"] = ctx;
+            std::map<std::string, std::string> hdrs = {
+                {"Content-Type", "application/json"},
+                {"User-Agent", prof.ua},
+                {"X-Goog-Api-Format-Version", "2"}
+            };
+            auto resp = client.fetch("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", "POST", hdrs, body.dump(), false, 1);
+            if (resp.status == 200) {
+                Json parsed = Json::parse(resp.text());
+                std::string v = parsed["responseContext"]["visitorData"].str();
+                if (!v.empty()) return v;
+            }
+        } catch (...) {}
+        return "";
+    }
+
     static PlayerCallResult call_player(const HTTPClient& client, const std::string& vid, const Profile& prof, const std::string& visitor_data) {
-        Json c = Json::object();
-        c["clientName"] = prof.name;
-        c["clientVersion"] = prof.version;
-        c["hl"] = "en";
-        c["gl"] = "US";
-        c["userAgent"] = prof.ua;
-        if (!visitor_data.empty()) c["visitorData"] = visitor_data;
-        if (prof.android_sdk > 0) c["androidSdkVersion"] = prof.android_sdk;
-        for (const auto& [k, v] : prof.extra) c[k] = v;
-
-        Json ctx = Json::object(); ctx["client"] = c;
-        Json body = Json::object();
-        body["videoId"] = vid;
-        body["context"] = ctx;
-        body["contentCheckOk"] = true;
-        body["racyCheckOk"] = true;
-
-        std::map<std::string, std::string> hdrs = {
-            {"Content-Type", "application/json"},
-            {"User-Agent", prof.ua},
-            {"X-YouTube-Client-Name", prof.id_hdr},
-            {"X-YouTube-Client-Version", prof.version},
-            {"Origin", "https://www.youtube.com"}
-        };
-        if (!visitor_data.empty()) hdrs["X-Goog-Visitor-Id"] = visitor_data;
+        const bool is_visionos = std::strcmp(prof.name, "VISIONOS") == 0;
+        std::string active_visitor = visitor_data;
+        if (is_visionos && active_visitor.empty()) {
+            active_visitor = fetch_visionos_visitor_id(client);
+        }
+        PlayerRequestSpec spec = build_player_request(vid, prof, active_visitor);
+        auto hdrs = std::move(spec.headers);
 
         if (prof.cookies) {
             std::string sap = client.cookies.value_named("SAPISID", "youtube.com");
@@ -2293,8 +2427,12 @@ private:
             }
         }
 
-        auto resp = client.fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", "POST", hdrs, body.dump(), prof.cookies);
-        return {resp.status == 200 ? Json::parse(resp.text()) : Json(), resp.status};
+        auto resp = client.fetch(spec.url, "POST", hdrs, spec.body.dump(), prof.cookies);
+        Json out = resp.status == 200 ? Json::parse(resp.text()) : Json();
+        if (is_visionos && out.is_obj()) {
+            out["_ubitCpn"] = spec.cpn;
+        }
+        return {std::move(out), resp.status};
     }
 
 public:
@@ -2517,10 +2655,7 @@ public:
             "ANDROID", "20.10.38", "3", "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
             {{"osName","Android"},{"osVersion","15"}}, false, 35
         };
-        const Profile visionos_profile = {
-            "VISIONOS", "1.02", "101", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-            {{"deviceMake","Apple"},{"deviceModel","RealityDevice17,1"},{"osName","visionOS"},{"osVersion","26.5.23O471"}}, false
-        };
+        const Profile visionos_profile = visionos_profile_spec();
         const Profile ios_profile = {
             "IOS", "21.26.4", "5", "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
             {{"deviceMake","Apple"},{"deviceModel","iPhone16,2"},{"osName","iPhone"},{"osVersion","18.3.2.22D82"}}, false
@@ -2663,9 +2798,11 @@ public:
             if (sd["adaptiveFormats"].is_arr()) for (const auto& x : sd["adaptiveFormats"].a) raw_fmts.push_back(x);
 
             std::vector<MediaFormat> parsed;
+            const std::string resp_cpn = resp["_ubitCpn"].str();
             for (const auto& f : raw_fmts) {
                 std::string furl = f["url"].str();
                 if (furl.empty()) continue;
+                if (!resp_cpn.empty()) furl = append_cpn(furl, resp_cpn);
                 MediaFormat mf;
                 mf.id = std::to_string(f["itag"].i64());
                 mf.url = furl;
@@ -2839,6 +2976,8 @@ public:
 
     static std::string fetch_fresh_visitor(const HTTPClient& client, const std::string& video_id) {
         try {
+            std::string iv = fetch_visionos_visitor_id(client);
+            if (!iv.empty()) return iv;
             auto sw = client.fetch("https://www.youtube.com/sw.js_data", "GET", {}, "", false, 1);
             if (sw.status == 200) {
                 std::string text = sw.text();

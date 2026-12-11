@@ -24,14 +24,15 @@ int main() {
     auto preferred = youtube_client_order("IOS");
     assert(preferred.size() == 4);
     assert(preferred[0] == "IOS");
-    assert(preferred[1] == "ANDROID");
+    assert(preferred[1] == "VISIONOS");
 
     auto fallback = youtube_client_order("");
-    assert(fallback[0] == "ANDROID");
+    assert(fallback[0] == "VISIONOS");
+    assert(fallback[1] == "ANDROID");
     assert(fallback[3] == "TVHTML5");
 
     auto unknown = youtube_client_order("NOT_A_CLIENT");
-    assert(unknown[0] == "ANDROID");
+    assert(unknown[0] == "VISIONOS");
 
     fs::remove_all(dir);
     std::cout << "youtube session test passed\n";

@@ -60,10 +60,11 @@ inline void save_youtube_session(const std::filesystem::path& config_dir, const 
     }
 }
 
-// Default order: Android first (direct adaptive formats, no player JS), then the
-// no-token clients, then TV. A successful client moves to the front next time.
+// Default order: VISIONOS first (matches NewPipeExtractor v0.27.1: no PO token,
+// direct adaptive + HLS streams), then ANDROID, IOS, and TVHTML5.
+// A successful client moves to the front next time.
 inline std::vector<std::string> youtube_client_order(const std::string& last_client) {
-    std::vector<std::string> order = {"ANDROID", "VISIONOS", "IOS", "TVHTML5"};
+    std::vector<std::string> order = {"VISIONOS", "ANDROID", "IOS", "TVHTML5"};
     auto it = std::find(order.begin(), order.end(), last_client);
     if (it != order.end() && it != order.begin()) {
         std::string name = *it;

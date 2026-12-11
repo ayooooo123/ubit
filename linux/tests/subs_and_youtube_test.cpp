@@ -281,7 +281,7 @@ int main() {
             threw = std::string(ex.what()).find("429") != std::string::npos;
         }
         assert(threw);
-        assert(calls_429.size() == 1 && calls_429[0] == "ANDROID");
+        assert(calls_429.size() == 1 && calls_429[0] == "VISIONOS");
 
         // Oversized Retry-After delta-seconds and far-future HTTP-date cap safely without overflow
         assert(HTTPClient::parse_retry_after_ms("99999999999999999999", now_epoch) == 86400LL * 365LL * 1000LL);
@@ -340,7 +340,7 @@ int main() {
                 caught_429 = true;
             }
             assert(caught_429);
-            assert(range_player_calls.size() == 1 && range_player_calls[0] == "ANDROID");
+            assert(range_player_calls.size() == 1 && range_player_calls[0] == "VISIONOS");
             assert(srv.hits.load() == 1);
         }
 
@@ -377,7 +377,7 @@ int main() {
                 caught_429 = true;
             }
             assert(caught_429);
-            assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "ANDROID");
+            assert(hls_player_calls.size() == 1 && hls_player_calls[0] == "VISIONOS");
             assert(srv.hits.load() == 1);
         }
 
@@ -410,6 +410,52 @@ int main() {
             assert(preferred_calls.size() == 1 && preferred_calls[0] == "IOS");
             assert(chosen_client == "IOS");
             assert(chosen_visitor == "CgtTEST");
+        }
+
+        // VISIONOS 1.04 request spec matches NewPipe v0.27.1 wire format and appends &cpn= to stream URLs
+        {
+            auto prof = YouTubeExtractor::visionos_profile_spec();
+            auto spec = YouTubeExtractor::build_player_request("VQH8ZTgna3Q", prof, "CgtVISITOR", "AbCdEfGh12345678", "tParam123456");
+            assert(spec.url == "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=tParam123456&id=VQH8ZTgna3Q");
+            assert(spec.headers["User-Agent"] == "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)");
+            assert(spec.headers["X-Goog-Api-Format-Version"] == "2");
+            assert(spec.headers.find("X-YouTube-Client-Name") == spec.headers.end());
+            assert(spec.headers.find("Origin") == spec.headers.end());
+            assert(spec.body["cpn"].str() == "AbCdEfGh12345678");
+            assert(spec.body["context"]["client"]["clientVersion"].str() == "1.04");
+            assert(spec.body["context"]["client"]["clientScreen"].str() == "WATCH");
+            assert(spec.body["context"]["client"]["platform"].str() == "MOBILE");
+            assert(spec.body["context"]["client"]["osVersion"].str() == "26.6.0.23O770");
+            assert(spec.body["context"]["client"]["visitorData"].str() == "CgtVISITOR");
+            assert(!spec.body["context"]["client"].has("userAgent"));
+            assert(YouTubeExtractor::append_cpn("https://rr1.googlevideo.com/videoplayback?itag=140", "AbCdEfGh12345678")
+                == "https://rr1.googlevideo.com/videoplayback?itag=140&cpn=AbCdEfGh12345678");
+            assert(YouTubeExtractor::append_cpn("https://rr1.googlevideo.com/videoplayback?itag=140&cpn=existing", "AbCdEfGh12345678")
+                == "https://rr1.googlevideo.com/videoplayback?itag=140&cpn=existing");
+
+            Json fmt_with_cpn = Json::object();
+            fmt_with_cpn["itag"] = (int64_t)140;
+            fmt_with_cpn["url"] = "https://rr1.googlevideo.com/videoplayback?itag=140";
+            fmt_with_cpn["mimeType"] = "audio/mp4";
+            fmt_with_cpn["contentLength"] = "3000000";
+            std::string probed_url;
+            MediaInfo cpn_info = YouTubeExtractor::extract_video_with_deps(
+                "VQH8ZTgna3Q",
+                false,
+                [&]() { return YouTubeExtractor::WatchContext{"CgtVISITOR", Json(), 200}; },
+                [&](const auto&, const std::string&) {
+                    Json r = make_player_resp("OK", {}, {fmt_with_cpn});
+                    r["_ubitCpn"] = "AbCdEfGh12345678";
+                    return YouTubeExtractor::PlayerCallResult{std::move(r), 200};
+                },
+                [&](const std::string& url, int64_t, const std::string&) {
+                    probed_url = url;
+                    return true;
+                },
+                [&](const std::string&, const std::string&) { return std::vector<MediaFormat>{}; }
+            );
+            assert(probed_url == "https://rr1.googlevideo.com/videoplayback?itag=140&cpn=AbCdEfGh12345678");
+            assert(!cpn_info.formats.empty() && cpn_info.formats[0].url == probed_url);
         }
         ++passed_cases;
     }

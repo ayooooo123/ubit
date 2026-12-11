@@ -74,18 +74,21 @@ public struct YouTubeExtractor: SiteExtractor {
         public let requiresJS: Bool
     }
 
-    /// Primary 2026 client: Apple VisionOS (`VISIONOS` 1.02, ID 101) — requires NO GVS PO token on HTTPS, DASH, or HLS, and NO JS cipher!
-    private static let visionOSProfile = YTClientProfile(
+    /// Primary 2026 client: Apple VisionOS (`VISIONOS` 1.04, ID 101) — matches NewPipeExtractor v0.27.1:
+    /// `youtubei.googleapis.com` endpoint, native visionOS UA, `WATCH`/`MOBILE` context, `cpn` nonce, no PO token.
+    public static let visionOSProfile = YTClientProfile(
         label: "visionos",
         name: "VISIONOS",
-        version: "1.02",
+        version: "1.04",
         clientNameHeader: "101",
-        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        userAgent: "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)",
         extraFields: [
+            "clientScreen": "WATCH",
+            "platform": "MOBILE",
             "deviceMake": "Apple",
             "deviceModel": "RealityDevice17,1",
             "osName": "visionOS",
-            "osVersion": "26.5.23O471",
+            "osVersion": "26.6.0.23O770",
         ],
         supportsCookies: false,
         requiresJS: false
@@ -249,6 +252,17 @@ public struct YouTubeExtractor: SiteExtractor {
         } catch {
             if Self.isRateLimitError(error) {
                 throw Self.rateLimitExtractorError(error)
+            }
+        }
+        if !skipSWFallback && ctx.visitorData == nil {
+            do {
+                if let vd = try await fetchVisitorIdFromInnertube(client: client), !vd.isEmpty {
+                    ctx.visitorData = vd
+                }
+            } catch {
+                if Self.isRateLimitError(error) {
+                    throw Self.rateLimitExtractorError(error)
+                }
             }
         }
         if !skipSWFallback && ctx.visitorData == nil {
@@ -444,8 +458,8 @@ public struct YouTubeExtractor: SiteExtractor {
 
         var usedVisitor = watchCtx.visitorData
         var candidateProfiles: [YTClientProfile] = [
-            Self.androidProfile,
             Self.visionOSProfile,
+            Self.androidProfile,
             Self.iosProfile,
             Self.tvSamsungProfile,
             Self.webProfile,
@@ -536,6 +550,7 @@ public struct YouTubeExtractor: SiteExtractor {
             }
 
             var parsed: [MediaFormat] = []
+            let respCPN = resp["_ubitCpn"] as? String
             for f in rawFmts {
                 guard let itag = f["itag"] as? Int else { continue }
                 var streamURL = f["url"] as? String
@@ -546,6 +561,9 @@ public struct YouTubeExtractor: SiteExtractor {
                 guard var finalStreamURL = streamURL, !finalStreamURL.isEmpty else { continue }
                 if let solver = cachedSolver {
                     finalStreamURL = solver.transformNParam(in: finalStreamURL)
+                }
+                if let respCPN, !respCPN.isEmpty {
+                    finalStreamURL = Self.appendCPN(finalStreamURL, cpn: respCPN)
                 }
 
                 let mime = (f["mimeType"] as? String) ?? "video/mp4"
@@ -725,32 +743,81 @@ public struct YouTubeExtractor: SiteExtractor {
         )
     }
 
-    private func callPlayer(
+    public struct PlayerRequestSpec: @unchecked Sendable {
+        public let url: String
+        public let headers: [String: String]
+        public let body: [String: Any]
+        public let cpn: String
+    }
+
+    private static let nonceAlphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+    public static func generateNonce(length: Int) -> String {
+        guard length > 0 else { return "" }
+        var out = String()
+        out.reserveCapacity(length)
+        for _ in 0..<length {
+            out.append(nonceAlphabet[Int.random(in: 0..<nonceAlphabet.count)])
+        }
+        return out
+    }
+
+    public static func appendCPN(_ rawURL: String, cpn: String) -> String {
+        guard !cpn.isEmpty else { return rawURL }
+        if rawURL.contains("?cpn=") || rawURL.contains("&cpn=") {
+            return rawURL
+        }
+        return rawURL + (rawURL.contains("?") ? "&cpn=" : "?cpn=") + cpn
+    }
+
+    public static func buildPlayerRequest(
         videoID: String,
         profile: YTClientProfile,
         visitorData: String?,
         sts: Int?,
-        client: HTTPClient
-    ) async throws -> [String: Any] {
+        cpn: String? = nil,
+        tParam: String? = nil
+    ) -> PlayerRequestSpec {
+        let isVisionOS = profile.name == "VISIONOS"
+        let activeCPN = (cpn?.isEmpty == false) ? cpn! : generateNonce(length: 16)
+        let activeT = (tParam?.isEmpty == false) ? tParam! : generateNonce(length: 12)
+
         var clientDict: [String: Any] = [
             "clientName": profile.name,
             "clientVersion": profile.version,
             "hl": "en",
             "gl": "US",
-            "userAgent": profile.userAgent,
         ]
+        if isVisionOS {
+            clientDict["utcOffsetMinutes"] = 0
+        } else {
+            clientDict["userAgent"] = profile.userAgent
+        }
         if let visitorData, !visitorData.isEmpty {
             clientDict["visitorData"] = visitorData
         }
         for (k, v) in profile.extraFields { clientDict[k] = v }
 
-        let context: [String: Any] = ["client": clientDict]
+        var context: [String: Any] = ["client": clientDict]
+        if isVisionOS {
+            context["request"] = [
+                "internalExperimentFlags": [] as [Any],
+                "useSsl": true,
+            ]
+            context["user"] = [
+                "lockedSafetyMode": false,
+            ]
+        }
+
         var bodyObj: [String: Any] = [
             "videoId": videoID,
             "context": context,
             "contentCheckOk": true,
             "racyCheckOk": true,
         ]
+        if isVisionOS {
+            bodyObj["cpn"] = activeCPN
+        }
         if let sts {
             bodyObj["playbackContext"] = [
                 "contentPlaybackContext": [
@@ -760,17 +827,92 @@ public struct YouTubeExtractor: SiteExtractor {
             ]
         }
 
+        var headers: [String: String]
+        let url: String
+        if isVisionOS {
+            headers = [
+                "Content-Type": "application/json",
+                "User-Agent": profile.userAgent,
+                "X-Goog-Api-Format-Version": "2",
+            ]
+            url = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=\(activeT)&id=\(videoID)"
+        } else {
+            headers = [
+                "Content-Type": "application/json",
+                "User-Agent": profile.userAgent,
+                "X-YouTube-Client-Name": profile.clientNameHeader,
+                "X-YouTube-Client-Version": profile.version,
+                "Origin": "https://www.youtube.com",
+            ]
+            if let visitorData, !visitorData.isEmpty {
+                headers["X-Goog-Visitor-Id"] = visitorData
+            }
+            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        }
+
+        return PlayerRequestSpec(url: url, headers: headers, body: bodyObj, cpn: activeCPN)
+    }
+
+    private func fetchVisitorIdFromInnertube(client: HTTPClient) async throws -> String? {
+        let profile = Self.visionOSProfile
+        var clientDict: [String: Any] = [
+            "clientName": profile.name,
+            "clientVersion": profile.version,
+            "hl": "en",
+            "gl": "US",
+            "utcOffsetMinutes": 0,
+        ]
+        for (k, v) in profile.extraFields { clientDict[k] = v }
+        let bodyObj: [String: Any] = [
+            "context": [
+                "client": clientDict,
+                "request": [
+                    "internalExperimentFlags": [] as [Any],
+                    "useSsl": true,
+                ],
+                "user": [
+                    "lockedSafetyMode": false,
+                ],
+            ]
+        ]
         let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
-        var headers: [String: String] = [
+        let headers: [String: String] = [
             "Content-Type": "application/json",
             "User-Agent": profile.userAgent,
-            "X-YouTube-Client-Name": profile.clientNameHeader,
-            "X-YouTube-Client-Version": profile.version,
-            "Origin": "https://www.youtube.com",
+            "X-Goog-Api-Format-Version": "2",
         ]
-        if let visitorData, !visitorData.isEmpty {
-            headers["X-Goog-Visitor-Id"] = visitorData
+        let json = try await client.fetchJSON(
+            url: "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            method: "POST",
+            headers: headers,
+            body: bodyData,
+            includeCookies: false
+        )
+        let dict = json as? [String: Any]
+        return (dict?["responseContext"] as? [String: Any])?["visitorData"] as? String
+    }
+
+    private func callPlayer(
+        videoID: String,
+        profile: YTClientProfile,
+        visitorData: String?,
+        sts: Int?,
+        client: HTTPClient
+    ) async throws -> [String: Any] {
+        var activeVisitor = visitorData
+        if profile.name == "VISIONOS", (activeVisitor ?? "").isEmpty {
+            if let fetched = try? await fetchVisitorIdFromInnertube(client: client), !fetched.isEmpty {
+                activeVisitor = fetched
+            }
         }
+        let spec = Self.buildPlayerRequest(
+            videoID: videoID,
+            profile: profile,
+            visitorData: activeVisitor,
+            sts: sts
+        )
+        let bodyData = try JSONSerialization.data(withJSONObject: spec.body)
+        var headers = spec.headers
 
         if profile.supportsCookies,
            let sapisid = client.cookies.cookieValue(named: "SAPISID", forDomain: "youtube.com")
@@ -783,13 +925,17 @@ public struct YouTubeExtractor: SiteExtractor {
         }
 
         let json = try await client.fetchJSON(
-            url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            url: spec.url,
             method: "POST",
             headers: headers,
             body: bodyData,
             includeCookies: profile.supportsCookies
         )
-        return (json as? [String: Any]) ?? [:]
+        var out = (json as? [String: Any]) ?? [:]
+        if profile.name == "VISIONOS" {
+            out["_ubitCpn"] = spec.cpn
+        }
+        return out
     }
 
     private static func parseYouTubeMime(_ mime: String) -> (ext: String, vcodec: String?, acodec: String?) {

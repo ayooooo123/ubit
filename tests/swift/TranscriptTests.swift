@@ -57,6 +57,19 @@ struct TranscriptTests {
             expect(false, "sample.vtt failed: \(error)")
         }
 
+        // 1b. YouTube auto-caption VTT rolls: each cue repeats the previous line, plus 10 ms repeat cues.
+        do {
+            let doc = try Transcript.load(file: dir.appendingPathComponent("youtube-auto.vtt"))
+            let lines = Transcript.timestampedText(doc.cues).components(separatedBy: "\n")
+            expect(lines == [
+                "[0:00] so today we bake bread",
+                "[0:03] with flour and café water",
+                "[0:05] then we wait",
+            ], "rolling auto-captions shown once each: \(lines)")
+        } catch {
+            expect(false, "youtube-auto.vtt: \(error)")
+        }
+
         // 3. SRT with CRLF and comma decimals.
         do {
             let doc = try Transcript.load(file: dir.appendingPathComponent("sample.srt"))

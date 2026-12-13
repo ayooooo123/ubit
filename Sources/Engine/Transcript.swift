@@ -68,15 +68,22 @@ public enum TranscriptError: LocalizedError, Equatable {
 public enum Transcript {
     /// Parses a caption body through the shared cue parser, then trims and coalesces it.
     /// A leading byte-order mark is dropped so `\u{FEFF}<?xml` still reads as XML.
+    /// YouTube auto-captions roll: each cue repeats the previous line before its new words, and
+    /// a 10 ms cue repeats the line alone. Both collapse so every phrase appears once.
     public static func cues(fromRaw raw: String) -> [TranscriptCue] {
         let body = raw.unicodeScalars.first == "\u{FEFF}" ? String(raw.unicodeScalars.dropFirst()) : raw
         var out: [TranscriptCue] = []
         for cue in SponsorAndSubtitles.parseSubtitleCues(body) {
-            let text = normalize(cue.text)
+            var text = normalize(cue.text)
             guard !text.isEmpty, cue.end > cue.start else { continue }
-            if let last = out.last, last.text == text, cue.start <= last.end + 0.5 {
-                out[out.count - 1].end = max(last.end, cue.end)
-                continue
+            if let last = out.last, cue.start <= last.end + 0.5 {
+                if last.text == text {
+                    out[out.count - 1].end = max(last.end, cue.end)
+                    continue
+                }
+                if text.hasPrefix(last.text + " ") {
+                    text = String(text.dropFirst(last.text.count + 1))
+                }
             }
             out.append(TranscriptCue(start: cue.start, end: cue.end, text: text))
         }

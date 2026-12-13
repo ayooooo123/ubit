@@ -206,7 +206,12 @@ struct TranscriptTests {
                 if doc == nil { try? await Task.sleep(nanoseconds: 100_000_000) }
             }
             expect(doc?.lang == "ja" && doc?.name == "日本語", "served track metadata: \(String(describing: doc))")
-            expect(doc?.cues.count == 5 && doc?.cues[1].text == "東京のラーメンは美味しい 🍜", "served cues: \(doc?.cues ?? [])")
+            let cues = doc?.cues ?? []
+            expect(cues.count == 6 && cues[2].text == "東京のラーメンは美味しい 🍜", "served cues: \(cues)")
+            expect(cues.starts(with: [
+                TranscriptCue(start: 1, end: 3.5, text: "Welcome to the Café & bakery"),
+                TranscriptCue(start: 3.5, end: 5, text: "Welcome to the Café & bakery"),
+            ]), "served repeats must retain both time ranges: \(cues)")
             expect(doc?.source == "https://example.test/x", "source is the page URL")
         } catch {
             expect(false, "could not start python3 http.server: \(error)")

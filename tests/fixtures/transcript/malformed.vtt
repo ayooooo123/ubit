@@ -1,0 +1,12 @@
+WEBVTT
+
+00:00:05.000 --> 00:00:02.000
+end before start
+
+not a time --> also not
+garbage line
+
+00:00:01.000 00:00:02.000
+missing arrow
+
+00:00:03.000 --> 00:00:04.000

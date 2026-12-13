@@ -640,8 +640,8 @@ public struct MainWindowView: View {
                         .frame(width: 62)
                         .controlSize(.small)
 
+                    Spacer()
                     if !info.subtitles.isEmpty {
-                        Spacer()
                         let availLangs = Array(Set(info.subtitles.map(\.lang))).sorted().prefix(4).joined(separator: ",")
                         Text("Subs (\(info.subtitles.count)):")
                             .font(.system(size: 11))
@@ -651,6 +651,14 @@ public struct MainWindowView: View {
                             .frame(width: 90)
                             .controlSize(.small)
                     }
+                    Button("Transcript") {
+                        TranscriptWindowController.shared.show(
+                            info: info,
+                            preferredLangs: vm.chosenSubLangs.isEmpty ? vm.settings.subtitleLangs : vm.chosenSubLangs
+                        )
+                    }
+                    .controlSize(.small)
+                    .help(info.subtitles.isEmpty ? "This video has no captions" : "Read and search the captions")
                 }
             } else {
                 // Playlist items checklist
@@ -1214,11 +1222,15 @@ public final class UBitAppDelegate: NSObject, NSApplicationDelegate {
             handleIPC(msg)
         }
 
-        // Auto-Quit smoke test hook when `UBIT_SMOKE_SCREENSHOT` is set
+        // Auto-Quit smoke test hook when `UBIT_SMOKE_SCREENSHOT` is set; `UBIT_SMOKE_TRANSCRIPT=<caption file>`
+        // opens that file in the Transcript window and captures it instead of the main window.
         if let shotPath = ProcessInfo.processInfo.environment["UBIT_SMOKE_SCREENSHOT"], !shotPath.isEmpty {
+            let captionPath = ProcessInfo.processInfo.environment["UBIT_SMOKE_TRANSCRIPT"] ?? ""
+            if !captionPath.isEmpty { TranscriptWindowController.shared.show(file: URL(fileURLWithPath: captionPath)) }
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                if let win = self.mainWindow, let contentView = win.contentView {
+                let shotWindow = captionPath.isEmpty ? self.mainWindow : TranscriptWindowController.shared.window
+                if let win = shotWindow, let contentView = win.contentView {
                     let bounds = contentView.bounds
                     if let rep = contentView.bitmapImageRepForCachingDisplay(in: bounds) {
                         contentView.cacheDisplay(in: bounds, to: rep)
@@ -1335,6 +1347,11 @@ public final class UBitAppDelegate: NSObject, NSApplicationDelegate {
         openBr.target = self
         fileMenu.addItem(openBr)
 
+        let openCaptions = NSMenuItem(title: "Open Caption File…", action: #selector(menuOpenCaptionFile), keyEquivalent: "T")
+        openCaptions.keyEquivalentModifierMask = [.command, .shift]
+        openCaptions.target = self
+        fileMenu.addItem(openCaptions)
+
         let showFolder = NSMenuItem(title: "Show Downloads Folder", action: #selector(menuShowFolder), keyEquivalent: "O")
         showFolder.keyEquivalentModifierMask = [.command, .shift]
         showFolder.target = self
@@ -1384,6 +1401,7 @@ public final class UBitAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenSettings() { SettingsWindowController.shared.show(vm: vm) }
     @objc private func menuPasteDownload() { vm.pasteAndDownloadImmediately() }
     @objc private func menuOpenBrowser() { BrowserWindowController.shared.show() }
+    @objc private func menuOpenCaptionFile() { TranscriptWindowController.shared.openCaptionFile() }
     @objc private func menuPauseAll() { QueueManager.shared.pauseAll() }
     @objc private func menuResumeAll() { QueueManager.shared.resumeAll() }
     @objc private func menuClearFinished() { QueueManager.shared.clearFinished() }

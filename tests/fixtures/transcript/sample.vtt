@@ -1,0 +1,28 @@
+WEBVTT
+Kind: captions
+Language: mul
+
+NOTE This block has no timing line and must be skipped.
+
+STYLE
+::cue { color: white }
+
+intro
+00:00:01.000 --> 00:00:03.500 align:start position:0%
+<c.colorE5E5E5>Welcome to the Café</c> &amp; bakery
+
+00:00:03.500 --> 00:00:05.000
+Welcome to the Café &amp; bakery
+
+00:00:05.000 --> 00:00:07.250
+東京の<b>ラーメン</b>は美味しい 🍜
+
+00:00:07.250 --> 00:00:09.000
+ﾊﾛｰ ワールド
+
+00:00:09.000 --> 00:00:11.000
+مرحبا بالعالم
+
+01:02:03.000 --> 01:02:05.000
+  spread
+  over   two lines

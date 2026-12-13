@@ -79,6 +79,8 @@ public enum CLIRunner {
             return runList(Array(rawArgs.dropFirst()))
         case "subs":
             return await runSubs(Array(rawArgs.dropFirst()))
+        case "transcript":
+            return await runTranscript(Array(rawArgs.dropFirst()))
         case "settings":
             return runSettings(Array(rawArgs.dropFirst()))
         case "sites":
@@ -602,6 +604,101 @@ public enum CLIRunner {
         return s + String(repeating: " ", count: width - s.count)
     }
 
+    // MARK: - `ubit transcript`
+
+    private static func runTranscript(_ args: [String]) async -> Int32 {
+        var jsonMode = false, plainMode = false
+        var lang = "", query = "", outPath: String?
+        var cookieSrc = Settings.load().cookies
+        var target: String?
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            let next: String? = i + 1 < args.count ? args[i + 1] : nil
+            switch a {
+            case "--json": jsonMode = true
+            case "--plain": plainMode = true
+            case "--lang", "--sub-langs":
+                guard let v = next else { fputs("error: \(a) needs a value\n", stderr); return 2 }
+                lang = v; i += 1
+            case "--search":
+                guard let v = next else { fputs("error: --search needs a value\n", stderr); return 2 }
+                query = v; i += 1
+            case "-o", "--output":
+                guard let v = next else { fputs("error: \(a) needs a file path\n", stderr); return 2 }
+                outPath = v; i += 1
+            case "--cookies":
+                guard let v = next else { fputs("error: --cookies needs a value\n", stderr); return 2 }
+                cookieSrc = v; i += 1
+            case "--no-cookies": cookieSrc = "none"
+            case "-h", "--help":
+                print("Usage: ubit transcript <url|caption-file> [--lang en] [--search TEXT] [--plain] [--json] [-o FILE]")
+                return 0
+            default:
+                if a.hasPrefix("-") || target != nil {
+                    fputs("error: unexpected argument \(a)\n", stderr)
+                    return 2
+                }
+                target = a
+            }
+            i += 1
+        }
+        guard let target else {
+            fputs("Usage: ubit transcript <url|caption-file> [--lang en] [--search TEXT] [--plain] [--json] [-o FILE]\n", stderr)
+            return 2
+        }
+
+        let doc: TranscriptDocument
+        do {
+            let fileURL = URL(fileURLWithPath: (target as NSString).expandingTildeInPath)
+            let isLocal = !target.contains("://") && (FileManager.default.fileExists(atPath: fileURL.path)
+                || ["vtt", "srt", "xml", "srv3"].contains(fileURL.pathExtension.lowercased()))
+            if isLocal {
+                doc = try Transcript.load(file: fileURL)
+            } else {
+                let settings = Settings.load()
+                var opts = DownloadRequestOptions.from(settings: settings)
+                opts.cookieSource = cookieSrc
+                opts.subsOnly = true
+                let engine = DownloadEngine()
+                let info = try await engine.extract(url: target, settings: settings, options: opts)
+                doc = try await Transcript.load(info: info, lang: lang, client: engine.makeClient(settings: settings, options: opts))
+            }
+        } catch {
+            fputs("error: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+
+        var shown = doc
+        shown.cues = Transcript.filtered(doc.cues, query: query)
+        if shown.cues.isEmpty {
+            fputs("error: no transcript lines match \"\(query)\"\n", stderr)
+            return 1
+        }
+
+        let body: String
+        if jsonMode {
+            guard let d = try? JSONSerialization.data(withJSONObject: shown.jsonObject, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return 1 }
+            body = String(decoding: d, as: UTF8.self)
+        } else {
+            body = plainMode ? Transcript.plainText(shown.cues) : Transcript.timestampedText(shown.cues)
+        }
+
+        guard let outPath else {
+            print(body)
+            return 0
+        }
+        let outURL = URL(fileURLWithPath: (outPath as NSString).expandingTildeInPath)
+        do {
+            try Data((body + "\n").utf8).write(to: outURL, options: .atomic)
+        } catch {
+            fputs("error: could not write \(outURL.path): \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+        print(outURL.path)
+        return 0
+    }
+
     // MARK: - `ubit list`, `ubit subs`, `ubit settings`, `ubit sites`, `ubit open`, `ubit browse`
 
     private static func runList(_ args: [String]) -> Int32 {
@@ -807,6 +904,7 @@ public enum CLIRunner {
           ubit formats <url> [--json]   List all stream formats for `-f`
           ubit list [--json]            Downloads across the app and CLI
           ubit subs [add|remove|check]  Subscribe to channels and playlists
+          ubit transcript <url|file>    Searchable timestamped text from captions
           ubit settings [name [value]]  View or modify shared app/CLI settings
           ubit sites [--json]           List all \(ExtractorRegistry.supportedSiteNames.count) built-in site extractors
           ubit open [url...]            Send links to the app's download queue
@@ -873,6 +971,7 @@ public enum CLIRunner {
         - `ubit info <url> --json` — Probe metadata (`id`, `title`, `site`, `author`, `duration`, `isLive`, `isDRM`, `formats`, `subtitles`, `chapters`, `entries`) without downloading.
         - `ubit formats <url> --json` — Return JSON array of `MediaFormat` objects (`id`, `ext`, `proto`, `vcodec`, `acodec`, `width`, `height`, `fps`, `bitrate`, `filesize`).
         - `ubit list --json` — Return JSON array of library/queue items (`id`, `url`, `title`, `state`, `path`, `downloadedBytes`, `totalBytes`).
+        - `ubit transcript <url|caption-file> [--lang en] [--search TEXT] [--plain] [--json] [-o FILE]` — Offline transcript from the page's existing captions or a local `.vtt`/`.srt`/YouTube XML file: `[m:ss] text` lines, `--plain` drops timestamps, `--json` returns `source`, `lang`, `name`, `isAutoGenerated`, `cues[{start,end,text}]`. Search is case, accent and width insensitive. No captions, no match, or an empty file exits `1` with an `error:` line; no speech recognition runs.
         - `ubit subs [list|add <url>|remove <n>|check] [--json] [--quiet]` — Manage channel/playlist subscriptions.
         - `ubit settings [key [value]] [--json]` — Read or mutate persistent settings (`\(AppPaths.settingsFile.path)`).
         - `ubit sites --json` — Return JSON array of \(ExtractorRegistry.supportedSiteNames.count) built-in site extractors.

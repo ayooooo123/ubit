@@ -30,6 +30,7 @@ ubit info --json "<url>"
 - For Substack, a publication URL lists its free video and audio posts as `entries`, and uBit refuses subscriber-only posts. uBit waits about 1 s between Substack requests, so a large publication takes a while to list.
 - For BitChute, channel URLs list paginated video `entries` and video URLs resolve direct MP4 streams.
 - Check `subtitles` for human or ASR caption tracks (`--subs --sub-langs en --sub-files` downloads `.vtt` sidecars alongside media; `--subs-only --sub-langs en --info-json` fetches only `.vtt` transcripts and `.info.json` metadata without downloading media bytes).
+- Read captions as text with `ubit transcript --json "<url>"` (or a local `.vtt`/`.srt` file): `cues` hold `start`, `end` and `text`; `--search TEXT` keeps matching lines; `--plain -o FILE` exports plain text. Exit `1` with `error: no captions available for this video` means the page has no captions; uBit does not transcribe audio.
 
 ### 2. Download a Video or Audio File Deterministically
 

@@ -16,6 +16,7 @@
 | `Sources/Mux/MP4Box.swift` | Zero-dependency ISO-BMFF reader/writer: parses `stbl` + fragmented `moof`/`traf`/`trun` + `sidx`, plans byte-range sections, trims at sync keyframes, excises SponsorBlock sample intervals, builds `tx3g` subtitle & `chap`/`chpl` chapter tracks, writes `ilst` metadata (`©nam`, `©ART`, `©day`, `©cmt`, `desc`, `covr`), and emits fast-start MP4/M4A (`ftyp` + `moov` + `mdat`) |
 | `Sources/Mux/TSDemuxer.swift` | Pure-Swift 188-byte MPEG-TS (`PAT`/`PMT`/`PES`) demuxer converting Annex-B H.264 (`SPS`/`PPS` → `avcC`) and ADTS AAC (`esds`) into `MP4Track`s |
 | `Sources/Engine/SponsorBlock.swift` | Privacy-preserving 4-hex SHA-256 prefix SponsorBlock client, description chapter parser, WebVTT/SRT/XML subtitle parser, and timeline squeezer |
+| `Sources/Engine/Transcript.swift` | Offline transcript core: caption track choice, cue cleanup and merge, case/accent/width-insensitive search, `[m:ss]` and plain-text export (`ubit transcript`) |
 | `Sources/Engine/Converter.swift` | Native `AVFoundation`/`AudioToolbox` converter (`mov`, `m4a`, `wav`, `aiff`, `flac`), `ImageIO` baseline JPEG cover normalizer, `com.apple.metadata:kMDItemWhereFroms` binary plist `setxattr`, Music/TV AppleScript importer, and optional system `ffmpeg` passthrough (`mp3`, `opus`, `mkv`, `webm`) |
 | `Sources/Engine/DownloadEngine.swift` | Full download pipeline (`FormatSelector`, `sidx` fast section fetch, stale-URL 403/410 re-extraction, muxing, sidecars, `DownloadEventPayload` emission) |
 | `Sources/Extractors/Extractor.swift` | `SiteExtractor` protocol, `ExtractorRegistry` (37 extractors + direct URLs + `ytsearch:`), balanced-JSON/HTML utilities, and `GenericExtractor` (OpenGraph, JSON-LD, `<video>`, inline `.m3u8`/`.mpd`) |
@@ -27,6 +28,7 @@
 | `Sources/CLI/CLI.swift` | Complete CLI (`get`, `info`, `formats`, `list`, `subs`, `settings`, `sites`, `open`, `browse`, `version`, `--llms`) with NDJSON streaming, ANSI progress bar, and two-stage `SIGINT` handler |
 | `Sources/UI/MainWindow.swift` | Native dark-onyx `AppKit` + `SwiftUI` main window, live link preview card, grayscale-to-vivid progress artwork (`ColorFillArtworkView`), `QLPreviewPanel` Quick Look, Settings window, Menu Bar item |
 | `Sources/UI/BrowserWindow.swift` | `WKWebView` built-in browser (`⌘B`) with document-start `fetch`/`XHR`/media element sniffer across all frames, `WKContentRuleList` adblocker, and automatic cookie export |
+| `Sources/UI/TranscriptWindow.swift` | Transcript window (preview card **Transcript** button, File ▸ Open Caption File… `⌘⇧T`): search, copy, export text, unavailable state |
 | `build.sh` | Compiles `arm64-apple-macos14.0` with `-Osize -whole-module-optimization -gnone -Xlinker -dead_strip`, strips non-global symbols, generates programmatic `AppIcon.icns`, ad-hoc signs `dist/uBit.app`, and packs `dist/ubit-0.3.0-darwin-arm64.tar.gz` |
 
 ## Architectural Rules & Invariants
@@ -50,6 +52,9 @@ c++ -std=c++20 -O0 linux/tests/bitchute_test.cpp -o /tmp/ubit-bitchute-cpp-test 
 swiftc -parse-as-library -target arm64-apple-macos14.0 Sources/Core/Models.swift Sources/Mux/MP4Box.swift Sources/Mux/TSDemuxer.swift tests/swift/TSDemuxerTests.swift -o /tmp/ubit-ts-swift-test && /tmp/ubit-ts-swift-test
 c++ -std=c++20 -O0 linux/tests/ts_demux_test.cpp -o /tmp/ubit-ts-cpp-test && /tmp/ubit-ts-cpp-test
 
+# Offline transcript tests: caption fixtures (VTT/SRT/XML, Unicode, malformed, empty) + a 127.0.0.1 python3 http.server
+swiftc -parse-as-library -target arm64-apple-macos14.0 -lsqlite3 Sources/Core/*.swift Sources/Mux/*.swift Sources/Engine/*.swift Sources/Extractors/*.swift tests/swift/TranscriptTests.swift -o /tmp/ubit-transcript-test && /tmp/ubit-transcript-test tests/fixtures/transcript
+
 # Build stripped release app bundle + CLI symlink + .tar.gz archive
 ./build.sh
 
@@ -65,6 +70,9 @@ UBIT_CONFIG_DIR=/tmp/ubit-e2e ./dist/ubit get -a --section 0:00-0:08 --to wav --
 
 # Live E2E: GUI window render smoke check
 UBIT_CONFIG_DIR=/tmp/ubit-e2e UBIT_SMOKE_SCREENSHOT=/tmp/ubit-e2e/window.png ./dist/uBit.app/Contents/MacOS/ubit
+
+# Offline E2E: Transcript window render smoke check (caption file, no network)
+UBIT_SMOKE_SCREENSHOT=/tmp/ubit-e2e/transcript.png UBIT_SMOKE_TRANSCRIPT=$PWD/tests/fixtures/transcript/sample.vtt ./dist/uBit.app/Contents/MacOS/ubit
 ```
 
 ## WebAssembly Build (`linux/build_wasm.sh`)

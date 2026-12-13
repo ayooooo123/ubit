@@ -40,6 +40,11 @@ jobs:
             tests/swift/YouTubeSessionTests.swift \
             -o "$RUNNER_TEMP/ubit-youtube-session-tests"
           "$RUNNER_TEMP/ubit-youtube-session-tests"
+          swiftc -parse-as-library -target arm64-apple-macos14.0 -lsqlite3 \
+            Sources/Core/*.swift Sources/Mux/*.swift Sources/Engine/*.swift Sources/Extractors/*.swift \
+            tests/swift/TranscriptTests.swift \
+            -o "$RUNNER_TEMP/ubit-transcript-tests"
+          "$RUNNER_TEMP/ubit-transcript-tests" tests/fixtures/transcript
       - name: Verify CLI & Agent Contract
         run: |
           ./dist/ubit version

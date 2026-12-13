@@ -26,27 +26,28 @@ struct TranscriptTests {
         let dir = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "tests/fixtures/transcript")
 
         // 1. WebVTT: header, NOTE and STYLE blocks skipped; tags stripped; entities decoded;
-        //    the repeated caption merges into one line; Unicode kept intact.
+        //    independent captions keep their timing and Unicode.
         do {
             let doc = try Transcript.load(file: dir.appendingPathComponent("sample.vtt"))
             let texts = doc.cues.map(\.text)
             expect(texts == [
+                "Welcome to the Café & bakery",
                 "Welcome to the Café & bakery",
                 "東京のラーメンは美味しい 🍜",
                 "ﾊﾛｰ ワールド",
                 "مرحبا بالعالم",
                 "spread over two lines",
             ], "vtt texts: \(texts)")
-            expect(doc.cues.first?.start == 1.0 && doc.cues.first?.end == 5.0, "repeated cue merged to 1.0-5.0")
+            expect(doc.cues.prefix(2).map(\.start) == [1, 3.5] && doc.cues.prefix(2).map(\.end) == [3.5, 5], "independent timings")
             expect(doc.cues.last?.start == 3723.0, "hour timestamp parsed")
 
             let stamped = Transcript.timestampedText(doc.cues).components(separatedBy: "\n")
             expect(stamped.first == "[0:01] Welcome to the Café & bakery", "first stamped line: \(stamped.first ?? "nil")")
             expect(stamped.last == "[1:02:03] spread over two lines", "hour stamp: \(stamped.last ?? "nil")")
-            expect(Transcript.plainText(doc.cues).hasPrefix("Welcome to the Café & bakery\n東京の"), "plain text has no stamps")
+            expect(Transcript.plainText(doc.cues) == texts.joined(separator: "\n"), "plain text has no stamps")
 
             // 2. Search ignores case, accents and width.
-            expect(Transcript.filtered(doc.cues, query: "CAFE").map(\.text) == ["Welcome to the Café & bakery"], "accent/case search")
+            expect(Transcript.filtered(doc.cues, query: "CAFE").map(\.start) == [1, 3.5], "accent/case search")
             expect(Transcript.filtered(doc.cues, query: "ラーメン").count == 1, "Japanese search")
             expect(Transcript.filtered(doc.cues, query: "ハロー").count == 1, "half-width katakana matches full-width query")
             expect(Transcript.filtered(doc.cues, query: "بالعالم").count == 1, "Arabic search")
@@ -56,6 +57,34 @@ struct TranscriptTests {
         } catch {
             expect(false, "sample.vtt failed: \(error)")
         }
+
+        for vtt in [false, true] {
+            let separator = vtt ? "." : ","
+            let header = vtt ? "WEBVTT\n\n" : ""
+            let raw = [(1, "I"), (2, "I agree."), (3, "I agree."), (6, "I agree. Really.")]
+                .map { start, text in
+                    "\(start)\n00:00:0\(start)\(separator)000 --> 00:00:0\(start + 1)\(separator)000\n\(text)"
+                }.joined(separator: "\n\n")
+            let cues = Transcript.cues(fromRaw: header + raw)
+            expect(Transcript.plainText(cues) == "I\nI agree.\nI agree.\nI agree. Really.", "independent repeats: \(cues)")
+            let matches = Transcript.filtered(cues, query: "I agree.")
+            expect(Transcript.timestampedText(matches) == "[0:02] I agree.\n[0:03] I agree.\n[0:06] I agree. Really.", "search and gap: \(matches)")
+        }
+
+        let gap = Transcript.cues(fromRaw: """
+        WEBVTT
+
+        00:00:00.000 --> 00:00:01.000
+        Hello
+
+        00:00:01.000 --> 00:00:01.010
+        Hello
+
+        00:00:01.110 --> 00:00:02.000
+        Hello
+        again
+        """)
+        expect(Transcript.plainText(gap) == "Hello\nHello\nHello again", "a gap breaks the rolling sequence")
 
         // 1b. YouTube auto-caption VTT rolls: each cue repeats the previous line, plus 10 ms repeat cues.
         do {

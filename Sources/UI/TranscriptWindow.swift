@@ -1,204 +1,42 @@
 import AppKit
-import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Transcript Window: searchable, timestamped text from existing captions
-
 @MainActor
-final class TranscriptModel: ObservableObject {
-    enum Phase {
-        case loading
-        case ready(TranscriptDocument)
-        case unavailable(String)
-    }
-
-    @Published var phase: Phase = .loading
-    @Published var query: String = ""
-    @Published var lang: String = ""
-
-    let title: String
-    let langs: [String]
-    private let info: MediaInfo?
+public final class TranscriptWindowController: NSObject {
+    public static let shared = TranscriptWindowController()
+    private(set) var window: NSWindow?
+    private let search = NSSearchField()
+    private let language = NSPopUpButton()
+    private let status = NSTextField(labelWithString: "")
+    private let scroll = NSTextView.scrollableTextView()
+    private let copyButton = NSButton(title: "Copy", target: nil, action: #selector(copyVisible))
+    private let exportButton = NSButton(title: "Export Text…", target: nil, action: #selector(exportPlainText))
+    private var title = ""
+    private var info: MediaInfo?
+    private var document: TranscriptDocument?
+    private var visible: [TranscriptCue] = []
     private var loadTask: Task<Void, Never>?
 
-    init(info: MediaInfo, preferredLangs: String) {
+    public func show(info: MediaInfo, preferredLangs: String) {
+        let langs = Transcript.availableLangs(info.subtitles)
+        present(info.title, langs: langs)
         self.info = info
-        self.title = info.title
-        self.langs = Transcript.availableLangs(info.subtitles)
-        let wanted = preferredLangs.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-        self.lang = wanted.first(where: { w in langs.contains { $0 == w || $0.hasPrefix(w + "-") } }) ?? ""
+        for spec in preferredLangs.split(separator: ",") {
+            let wanted = spec.trimmingCharacters(in: .whitespaces).lowercased()
+            if let match = langs.first(where: { $0 == wanted || $0.hasPrefix(wanted + "-") }) {
+                language.selectItem(withTitle: match)
+                break
+            }
+        }
         reload()
     }
 
-    init(file: URL) {
-        self.info = nil
-        self.title = file.lastPathComponent
-        self.langs = []
-        do {
-            phase = .ready(try Transcript.load(file: file))
-        } catch {
-            phase = .unavailable(Self.message(for: error))
-        }
-    }
-
-    var cues: [TranscriptCue] {
-        guard case .ready(let doc) = phase else { return [] }
-        return Transcript.filtered(doc.cues, query: query)
-    }
-
-    func reload() {
-        guard let info else { return }
-        loadTask?.cancel()
-        phase = .loading
-        let lang = self.lang
-        loadTask = Task {
-            let settings = Settings.load()
-            let client = DownloadEngine().makeClient(settings: settings, options: DownloadRequestOptions.from(settings: settings))
-            let next: Phase
-            do {
-                next = .ready(try await Transcript.load(info: info, lang: lang, client: client))
-            } catch {
-                next = .unavailable(Self.message(for: error))
-            }
-            guard !Task.isCancelled else { return }
-            phase = next
-        }
-    }
-
-    func copyVisible() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(Transcript.timestampedText(cues), forType: .string)
-    }
-
-    func exportPlainText() {
-        guard case .ready(let doc) = phase else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = FormatHelpers.sanitizeFilename(title) + ".txt"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        try? Data((Transcript.plainText(doc.cues) + "\n").utf8).write(to: url, options: .atomic)
-    }
-
-    private static func message(for error: Error) -> String {
-        let text = error.localizedDescription
-        return text.prefix(1).uppercased() + text.dropFirst() + "."
-    }
-}
-
-struct TranscriptView: View {
-    @ObservedObject var model: TranscriptModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search transcript", text: $model.query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                if model.langs.count > 1 {
-                    Picker("Language", selection: $model.lang) {
-                        Text("Auto").tag("")
-                        ForEach(model.langs, id: \.self) { Text($0).tag($0) }
-                    }
-                    .labelsHidden()
-                    .frame(width: 96)
-                    .controlSize(.small)
-                    .onChange(of: model.lang) { _, _ in model.reload() }
-                }
-            }
-            .padding(8)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-
-            content
-
-            HStack(spacing: 10) {
-                Text(status)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Copy") { model.copyVisible() }
-                    .disabled(model.cues.isEmpty)
-                Button("Export Text…") { model.exportPlainText() }
-                    .disabled(!isReady)
-            }
-            .controlSize(.small)
-        }
-        .padding(14)
-        .frame(minWidth: 460, minHeight: 360)
-        .background(Color(red: 0.06, green: 0.06, blue: 0.07))
-        .preferredColorScheme(.dark)
-    }
-
-    @ViewBuilder private var content: some View {
-        switch model.phase {
-        case .loading:
-            centered { ProgressView().controlSize(.small) }
-        case .unavailable(let message):
-            centered {
-                VStack(spacing: 6) {
-                    Image(systemName: "captions.bubble").font(.system(size: 24)).foregroundStyle(.secondary)
-                    Text("Transcript unavailable").font(.system(size: 13, weight: .semibold))
-                    Text(message).font(.system(size: 11.5)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }
-            }
-        case .ready:
-            if model.cues.isEmpty {
-                centered { Text("No lines match “\(model.query)”.").font(.system(size: 12)).foregroundStyle(.secondary) }
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(model.cues.enumerated()), id: \.offset) { _, cue in
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Text(Transcript.stamp(cue.start))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 56, alignment: .trailing)
-                                Text(cue.text)
-                                    .font(.system(size: 12.5))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                    .textSelection(.enabled)
-                    .padding(.vertical, 4)
-                }
-            }
-        }
-    }
-
-    private var isReady: Bool {
-        if case .ready = model.phase { return true }
-        return false
-    }
-
-    private var status: String {
-        guard case .ready(let doc) = model.phase else { return model.title }
-        let source = doc.lang.isEmpty ? doc.name : doc.lang + (doc.isAutoGenerated ? " (auto)" : "")
-        let shown = model.query.trimmingCharacters(in: .whitespaces).isEmpty
-            ? "\(doc.cues.count) lines"
-            : "\(model.cues.count) of \(doc.cues.count) lines"
-        return "\(shown) · \(source)"
-    }
-
-    private func centered<V: View>(@ViewBuilder _ v: () -> V) -> some View {
-        VStack { Spacer(); HStack { Spacer(); v(); Spacer() }; Spacer() }
-    }
-}
-
-@MainActor
-public final class TranscriptWindowController {
-    public static let shared = TranscriptWindowController()
-    private(set) var window: NSWindow?
-
-    public func show(info: MediaInfo, preferredLangs: String) {
-        present(TranscriptModel(info: info, preferredLangs: preferredLangs))
-    }
-
     public func show(file: URL) {
-        present(TranscriptModel(file: file))
+        present(file.lastPathComponent, langs: [])
+        do { display(try Transcript.load(file: file)) }
+        catch { unavailable(error) }
     }
 
-    /// Lets the user pick a local `.vtt`, `.srt` or caption XML file; nothing leaves the Mac.
     public func openCaptionFile() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = ["vtt", "srt", "xml", "srv3"].compactMap { UTType(filenameExtension: $0) }
@@ -207,24 +45,116 @@ public final class TranscriptWindowController {
         show(file: url)
     }
 
-    private func present(_ model: TranscriptModel) {
-        let win = window ?? {
-            let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            w.appearance = NSAppearance(named: .darkAqua)
-            w.isReleasedWhenClosed = false
-            // A tool window: never join the main window's tab group and take over its frame.
-            w.tabbingMode = .disallowed
-            w.center()
-            return w
-        }()
-        win.title = "Transcript — \(model.title)"
-        win.contentView = NSHostingView(rootView: TranscriptView(model: model))
-        win.makeKeyAndOrderFront(nil)
+    @objc private func reload() {
+        guard let info else { return }
+        loadTask?.cancel()
+        display(nil, message: "Loading captions…")
+        let lang = language.indexOfSelectedItem > 0 ? language.titleOfSelectedItem ?? "" : ""
+        loadTask = Task {
+            let settings = Settings.load()
+            let client = DownloadEngine().makeClient(settings: settings, options: DownloadRequestOptions.from(settings: settings))
+            do {
+                let doc = try await Transcript.load(info: info, lang: lang, client: client)
+                if !Task.isCancelled { display(doc) }
+            } catch {
+                if !Task.isCancelled { unavailable(error) }
+            }
+        }
+    }
+
+    private func unavailable(_ error: Error) {
+        display(nil, message: "Transcript unavailable\n\n" + error.localizedDescription)
+    }
+
+    private func display(_ doc: TranscriptDocument?, message: String = "") {
+        document = doc
+        exportButton.isEnabled = doc != nil
+        if doc != nil { filterLines() }
+        else {
+            visible = []
+            status.stringValue = title
+            render(message)
+        }
+    }
+
+    @objc private func filterLines() {
+        guard let doc = document else { return }
+        visible = Transcript.filtered(doc.cues, query: search.stringValue)
+        let source = doc.lang.isEmpty ? doc.name : doc.lang + (doc.isAutoGenerated ? " (auto)" : "")
+        let count = search.stringValue.isEmpty ? "" : "\(visible.count) of "
+        status.stringValue = "\(count)\(doc.cues.count) lines · \(source)"
+        render(visible.isEmpty ? "No lines match “\(search.stringValue)”." : Transcript.timestampedText(visible))
+    }
+
+    private func render(_ text: String) {
+        copyButton.isEnabled = !visible.isEmpty
+        let view = scroll.documentView as! NSTextView
+        view.string = text
+        view.scrollRangeToVisible(NSRange(location: 0, length: 0))
+    }
+
+    @objc private func copyVisible() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(Transcript.timestampedText(visible), forType: .string)
+    }
+
+    @objc private func exportPlainText() {
+        guard let document else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = FormatHelpers.sanitizeFilename(title) + ".txt"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try Data((Transcript.plainText(document.cues) + "\n").utf8).write(to: url, options: .atomic) }
+        catch { NSApp.presentError(error) }
+    }
+
+    private func present(_ name: String, langs: [String]) {
+        loadTask?.cancel()
+        info = nil
+        title = name
+        search.stringValue = ""
+        language.removeAllItems()
+        language.addItem(withTitle: "Auto")
+        language.addItems(withTitles: langs)
+        language.isHidden = langs.count < 2
+        let win = window ?? makeWindow()
         window = win
+        win.title = "Transcript — \(name)"
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(search)
+    }
+
+    private func makeWindow() -> NSWindow {
+        search.placeholderString = "Search transcript"
+        search.sendsSearchStringImmediately = true
+        search.target = self
+        search.action = #selector(filterLines)
+        language.target = self
+        language.action = #selector(reload)
+        language.setAccessibilityLabel("Language")
+        copyButton.target = self
+        exportButton.target = self
+        status.lineBreakMode = .byTruncatingTail
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let text = scroll.documentView as! NSTextView
+        text.isEditable = false
+        text.font = .systemFont(ofSize: 13)
+        text.textContainerInset = NSSize(width: 6, height: 6)
+        let top = NSStackView(views: [search, language])
+        let bottom = NSStackView(views: [status, copyButton, exportButton])
+        let stack = NSStackView(views: [top, scroll, bottom])
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
+                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        win.contentMinSize = NSSize(width: 460, height: 360)
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.isReleasedWhenClosed = false
+        win.tabbingMode = .disallowed
+        win.contentView = stack
+        win.center()
+        return win
     }
 }

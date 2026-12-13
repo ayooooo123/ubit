@@ -72,18 +72,21 @@ public enum Transcript {
     /// a 10 ms cue repeats the line alone. Both collapse so every phrase appears once.
     public static func cues(fromRaw raw: String) -> [TranscriptCue] {
         let body = raw.unicodeScalars.first == "\u{FEFF}" ? String(raw.unicodeScalars.dropFirst()) : raw
+        let isVTT = body.hasPrefix("WEBVTT")
         var out: [TranscriptCue] = []
         for cue in SponsorAndSubtitles.parseSubtitleCues(body) {
             var text = normalize(cue.text)
             guard !text.isEmpty, cue.end > cue.start else { continue }
-            if let last = out.last, cue.start <= last.end + 0.5 {
-                if last.text == text {
-                    out[out.count - 1].end = max(last.end, cue.end)
-                    continue
-                }
-                if text.hasPrefix(last.text + " ") {
-                    text = String(text.dropFirst(last.text.count + 1))
-                }
+            // Only collapse a contiguous VTT triplet: phrase, 10 ms echo, echo + new line.
+            // Keep the echo until the next cue confirms a roll, not just repeated speech.
+            if isVTT, out.count >= 2, let echo = out.last,
+               echo.end == cue.start, abs(echo.end - echo.start - 0.010) < 0.000001,
+               out[out.count - 2].end == echo.start, out[out.count - 2].text == echo.text,
+               let split = cue.text.firstIndex(of: "\n"),
+               normalize(String(cue.text[..<split])) == echo.text {
+                out.removeLast()
+                out[out.count - 1].end = echo.end
+                text = normalize(String(cue.text[cue.text.index(after: split)...]))
             }
             out.append(TranscriptCue(start: cue.start, end: cue.end, text: text))
         }

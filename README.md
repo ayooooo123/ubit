@@ -1,8 +1,8 @@
 # uBit (`ubit` / `uBit.app`)
 
-Download video and audio from the web — a **~1 MB** native desktop app and **agent-ready CLI** for **macOS (`arm64`)** and **Linux (`x86_64` & `arm64`)**. No Python, no `yt-dlp`, no FFmpeg required for MP4/M4A, and zero Pro paywalls.
+`uBit` is a **~1 MB** native video/audio downloader app and CLI for **macOS (`arm64`)**, **Linux (`x86_64` & `arm64`)**, and **Termux/Android (`arm64`)**. It is built for desktop users, shell scripts, and AI agents that need fast media downloads, keyframe clip cuts, and WAV/M4A extraction with no Python, `yt-dlp`, FFmpeg, or Pro paywalls.
 
-- **[Agent & Automation Docs (`docs/agents.md`)](docs/agents.md)** · **[Agent Skill (`skills/ubit/SKILL.md`)](skills/ubit/SKILL.md)** · **[`llms.txt`](llms.txt)** · **[Architecture (`AGENTS.md`)](AGENTS.md)**
+- **[Agent & Automation Docs (`docs/agents.md`)](docs/agents.md)** · **[Architecture (`docs/architecture.md`)](docs/architecture.md)** · **[Agent Skill (`skills/ubit/SKILL.md`)](skills/ubit/SKILL.md)** · **[`llms.txt`](llms.txt)**
 
 ---
 
@@ -94,7 +94,7 @@ ubit browse <url>                       # open in the WebKit media-sniffer brows
 ./build.sh
 ```
 
-Produces `dist/uBit.app`, `dist/ubit`, and `dist/ubit-0.3.0-darwin-arm64.tar.gz`.
+Produces `dist/uBit.app`, `dist/ubit`, and `dist/ubit-0.3.3-darwin-arm64.tar.gz`.
 
 ## License
 

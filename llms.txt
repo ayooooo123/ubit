@@ -1,13 +1,14 @@
 # uBit (ubit)
 
-> Ultra-small (~1.6 MB binary, ~862 KB archive), zero-paywall native macOS (`arm64`) video & audio downloader app and CLI with structured `--json` NDJSON streaming, `sidx` byte-range section trimming, pure-Swift ISO-BMFF MP4/M4A + MPEG-TS muxing, native AudioToolbox WAV/FLAC/MOV conversion, 35+ site extractors, and a built-in WebKit media-sniffer browser.
+> Ultra-small (~1 MB) native video & audio downloader app and CLI for macOS (`arm64`), Linux (`x86_64`/`arm64`), and Termux/Android (`arm64`) with structured `--json` NDJSON streaming, `sidx` byte-range section trimming, zero-FFmpeg ISO-BMFF MP4/M4A + MPEG-TS muxing, native WAV/FLAC/MOV conversion, 37 built-in site extractors, and a built-in WebKit media-sniffer browser on macOS.
 
 ## Agent & LLM Documentation
 
 - [Agent & Automation CLI Guide](docs/agents.md): Complete `--json` NDJSON event schema, exit codes (`0`, `1`, `2`, `130`), `--quiet` path capture, `--section` byte-range clip trimming, zero-FFmpeg `.wav` ASR extraction, and `UBIT_CONFIG_DIR` sandbox isolation.
+- [Architecture & Internals](docs/architecture.md): Two-pass `co64` ISO-BMFF muxer, MPEG-TS demuxer, WebAssembly host boundary (`linux/build_wasm.sh`), and embeddable C/Rust SDK (`sdk/`, `Cargo.toml`).
 - [Installable Agent Skill (`SKILL.md`)](skills/ubit/SKILL.md): Ready-to-use skill definition for Claude Code, Codex, OMP, and `npx skills add https://github.com/ayooooo123/ubit`.
-- [Contributor & Codebase Guide (`AGENTS.md`)](AGENTS.md): File layout, zero-dependency architecture invariants, two-pass `co64` MP4 muxer rules, and E2E verification commands.
-- [Project Overview (`README.md`)](README.md): Size benchmarks vs. Downbit 0.2.4, install one-liner, and interactive CLI/GUI usage.
+- [Contributor Guide (`AGENTS.md`)](AGENTS.md): Build/test commands, invariants, and contract sync rules.
+- [Project Overview (`README.md`)](README.md): Size comparison, install one-liner, and interactive CLI/GUI usage.
 
 ## Quick Commands for Agents
 
